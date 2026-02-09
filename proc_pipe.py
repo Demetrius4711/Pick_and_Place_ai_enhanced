@@ -45,8 +45,8 @@ def img_processing(combined):
     '''
     ChSum = 0
     block_orientation = []
-    path_contours = r"*\PR3\STORAGE\save_contours.json"
-    path_blockdata = r"*\PR3\STORAGE\block_infos.json"
+    path_contours = "/home/cobot-2/Desktop/PR3/Pick-and-Place/STORAGE/save_contours.json"
+    path_blockdata = "/home/cobot-2/Desktop/PR3/Pick-and-Place/STORAGE/block_info.json"
     try: 
         edges = cdf.detect_edges(CLAHE_Combined, 40, 100)
         ChSum +=1 
@@ -58,7 +58,7 @@ def img_processing(combined):
         ChSum +=1
         contours_f_JSON = cdf.load_contours_from_json(path_contours)
         ChSum += 1
-        momentencalc = cdf.calculate_centroids(contours_f_JSON)
+        momentencalc = cdf.calculate_centroids(contours_analysis)
         ChSum += 1
         cdf.save_centroids_to_json(momentencalc, path_blockdata)
         ChSum += 1

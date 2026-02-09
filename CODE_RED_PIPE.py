@@ -291,6 +291,7 @@ def CamCall(S):
             if depth_frame is None or color_frame is None:
                 print("Keine gültigen Frames erhalten, versuche erneut...")
                 continue
+            time.sleep(1)
 
             # Frames in Numpy Arrays konvertieren
             depth_image, color_image = cdf.Convert_Inp_To_NP(depth_frame, color_frame)

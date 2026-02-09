@@ -282,13 +282,16 @@ def save_contours(contours, path):
     output_json = path
     # Konvertiere Konturen in Liste
     contours_list = []
-    for contour in contours:
-        contours_list.append(contour.tolist())
-
-    #reasingning id to match those for momentcalcc
-    for i, contour in enumerate(contours_list):
-        contour["id"] = i
-
+    
+    for i, contour in enumerate(contours):
+        # Konvertiere Array zu Liste und füge ID hinzu
+        contours_list.append({
+            "id": i,
+            "contour": contour.tolist()
+        })
+    print("umschreiben hat geklappt")
+    
+    
     # JSON speichern
     with open(output_json, "w") as f:
         json.dump(contours_list, f, indent=4)
