@@ -7,8 +7,13 @@ import cam_pipeline as cp
 
 #cdf.clear_json_file()
 
-
-cp.CamCall(20, (500,700))
+# Starte Pipeline mit automatischem Greifen
+cp.CamCall(
+    S=50,                           # Dauer in Sekunden
+    filterdepth=(0, 15000),          # Tiefenbereich in mm - erweitert für größere Autorange
+    enable_gripper=True,            # Greifen aktivieren
+    cobot_position=(35  , 346, 290)        # Aktuelle Cobot-Position
+)
 
 
 #cdp.CamCall(20)

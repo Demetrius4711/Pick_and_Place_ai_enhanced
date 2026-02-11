@@ -210,21 +210,8 @@ def CamPipeline():
             # Tiefenmaske erstellen (600-700 mm für Suchbereich)
             depth_mask = cdf.Depth_filter(600, 700, depth_image)
 
-            # Kombiniertes Bild erstellen
-            combined_image = cdf.combine_image(depth_mask, color_image, depth_image)
-            
-            if combined_image is not None:
-                # Anzeigen des kombinierten Bildes
-                #cdf.show_img(combined_image)
-                
-                # Verarbeitungspipeline aufrufen
-                processedImg = pp.img_processing(combined_image)
-                
-                # Optional: Verarbeitungsergebnisse anzeigen
-                if processedImg is not None:
-                    print(f"Gefundene Konturen: {len(processedImg)}")
-            else:
-                print("Fehler beim Kombinieren der Bilder")
+            # Verarbeite mit voller Filterung, wende Maske am Ende an
+            processedImg = pp.img_processing(color_image=color_image, depth_image=depth_image, depth_mask=depth_mask)
             
             # Prüfen auf Beenden
             if cdf.Exit_Fkt():

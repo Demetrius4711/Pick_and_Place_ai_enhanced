@@ -53,67 +53,115 @@ def calculate_block_orientation_vektor(path_json_contours, path_json_moments):
         'rotation_vector': [main_axis_x, main_axis_y]  # Für Cobot-Steuerung
     }
 """
-def calculate_block_orientation_vektor(path_json_contours, path_json_moments):
-    # Lade Konturen (Liste von np.arrays)
-    contours = cdf.load_contours_from_json(path_json_contours)
-    
-    # Lade Zentroide (Liste von Dictionaries)
-    moments_list = cdf.load_centroids_from_json(path_json_moments)
-    
+import cv2
+import numpy as np
+import json
+
+def calculate_block_orientation_vektor(contours_analys, path_json_moments):
     results = []
-    
-    # Iteriere über alle Blöcke
-    for i, moment in enumerate(moments_list):
-        # Extrahiere Zentroid-Koordinaten aus dem Dictionary
-        cx = moment["cx"]
-        cy = moment["cy"]
+
+    try:
+        # Lade vollständige Zentroid-Daten
+        moments_data = cdf.load_centroids_from_json(path_json_moments)
+    except Exception as e:
+        print(f"Fehler beim Laden der JSON-Daten: {e}")
+        import traceback
+        traceback.print_exc()
+        return []
+
+    if len(contours_analys) != len(moments_data):
+        print(f"Anzahl der Konturen ({len(contours_analys)}) ≠ Anzahl der Zentroide ({len(moments_data)})")
+        return []
+
+    try:
+        # Lade auch die originalen JSON-Daten um IDs zu bekommen
+        import json
+        with open(path_json_moments, "r") as f:
+            moments_json = json.load(f)
         
-        # Verwende die entsprechende Kontur (gleicher Index)
-        contour = contours[i]
+        # Überprüfe ob moments_json im alten Format ist (mit id, cx, cy, area)
+        if moments_json and isinstance(moments_json[0], dict) and "cx" in moments_json[0]:
+            # Altes Format - Daten sind korrekt
+            pass
+        else:
+            # Neues Format mit Orientierungen - verwende die 'center' Daten
+            moments_json = None
         
-        # Berechne minimales umschließendes Rechteck
-        rect = cv2.minAreaRect(contour)
-        width, height = rect[1]
-        angle = rect[2]
-        
-        # Winkelkorrektur
-        corrected_angle = 90 + angle if angle < -45 else angle
-        
-        # Hauptachsen-Vektor berechnen
-        angle_rad = np.radians(corrected_angle)
-        main_axis_x = np.cos(angle_rad)
-        main_axis_y = np.sin(angle_rad)
-        
-        # Füge Ergebnis hinzu
-        results.append({
-            'id': moment["id"],  # ID aus den Zentroid-Daten
-            'center': (cx, cy),
-            'angle': corrected_angle,
-            'main_axis_x': main_axis_x,
-            'main_axis_y': main_axis_y,
-            'width': width,
-            'height': height,
-            'rotation_vector': [main_axis_x, main_axis_y]
-        })
-    
-    return results  # Liste aller berechneten Block-Orientierungen
+        for i, (contour, moment_coords) in enumerate(zip(contours_analys, moments_data)):
+            # ✅ Korrekte Form: (N, 1, 2)
+            contour = np.array(contour).reshape(-1, 1, 2)
+
+            cx = int(moment_coords[0])
+            cy = int(moment_coords[1])
+            # Hole die ID aus den originalen JSON-Daten
+            if moments_json and i < len(moments_json):
+                block_id = moments_json[i]["id"]
+            else:
+                block_id = i
+
+            # Berechne minimales umschließendes Rechteck
+            rect = cv2.minAreaRect(contour)
+            width, height = rect[1]
+            angle = rect[2]
+
+            # Winkelkorrektur
+            corrected_angle = 90 + angle if angle < -45 else angle
+
+            # Hauptachsen-Vektor
+            angle_rad = np.radians(corrected_angle)
+            main_axis_x = np.cos(angle_rad)
+            main_axis_y = np.sin(angle_rad)
+
+            results.append({
+                'id': block_id,
+                'center': (cx, cy),
+                'angle': corrected_angle,
+                'main_axis_x': float(main_axis_x),
+                'main_axis_y': float(main_axis_y),
+                'width': width,
+                'height': height,
+                'rotation_vector': [float(main_axis_x), float(main_axis_y)]
+            })
+
+    except Exception as e:
+        print(f"Fehler bei der Berechnung der Orientierung: {e}")
+        import traceback
+        traceback.print_exc()
+        return []
+
+    return results
 
 def update_json_with_blockdata(path_blockinfo, new_infos_block):
     """
-    Aktualisiert JSON-Daten mit Orientierungsdaten aus Contours.
+    Speichert Orientierungsdaten in block_info.json (überschreibt existierende Daten).
     
-    :param json_data: JSON-Daten (Dictionary oder String)
-    :param contours: List mit Blockinfo
-    :return: Aktualisierte JSON-Daten
+    :param path_blockinfo: Pfad zur block_info.json Datei
+    :param new_infos_block: Liste mit Orientierungsdaten von allen Blöcken
     """
-    try:    
-        upadeted_Blockdata = new_infos_block
-
+    try:
+        # Konvertiere NumPy-Datentypen zu Python-Datentypen für JSON-Serialisierung
+        cleaned_data = []
+        for block in new_infos_block:
+            cleaned_block = {}
+            for key, value in block.items():
+                if isinstance(value, np.integer):
+                    cleaned_block[key] = int(value)
+                elif isinstance(value, np.floating):
+                    cleaned_block[key] = float(value)
+                elif isinstance(value, (list, tuple)):
+                    cleaned_block[key] = [float(v) if isinstance(v, (np.floating, float)) else int(v) if isinstance(v, (np.integer, int)) else v for v in value]
+                else:
+                    cleaned_block[key] = value
+            cleaned_data.append(cleaned_block)
+        
+        # Speichere die bereinigten Daten
         with open(path_blockinfo, "w") as f:
-            json.dump(upadeted_Blockdata, f, indent=2)
-        print("Blockdaten wurden erfolgreich gespeichert")
+            json.dump(cleaned_data, f, indent=2)
+        print(f"Blockdaten erfolgreich gespeichert: {len(cleaned_data)} Blöcke")
     except Exception as e:
-        print("Speichern der gesammten Blockdaten hat nicht geklappt")
+        print(f"Fehler beim Speichern der Blockdaten: {e}")
+        import traceback
+        traceback.print_exc()
     
 
 def load_data(path): 

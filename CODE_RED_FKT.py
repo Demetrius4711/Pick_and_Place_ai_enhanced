@@ -183,8 +183,9 @@ def BGRtoGREY(rawstack):
 
 # Bilateral Blur (Noice Reduction without detaillost) 
 def BiBlur_Fkt(combined_img  ):
-        Blur_img = cv2.bilateralFilter(combined_img, d=15, sigmaColor=75, sigmaSpace=75)
-        return Blur_img
+    # Optimierte Parameter: kleinere d für schnellere Verarbeitung, höhere Sigma für bessere Rauschunterdrückung
+    Blur_img = cv2.bilateralFilter(combined_img, d=7, sigmaColor=85, sigmaSpace=85)
+    return Blur_img
 
 """
 #CLAHE (Contrast Limited Adaptive Histogram Equalization) Funktion
@@ -202,7 +203,8 @@ def CLAHE_Filter(image):
     l, a, b = cv2.split(lab)
     
     # Anwenden von CLAHE auf L-Kanal
-    clahe = cv2.createCLAHE(clipLimit= 2.0, tileGridSize=[8, 8])
+    # Bessere Balance zwischen Kontrasterhöhung und Artefaktvermeidung
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
     l_clahe = clahe.apply(l)
     
     # Zusammenfügen
@@ -242,7 +244,9 @@ def GaußBlur_Fkt(BiBlured_img):
 
 #median Blur
 def MedianBlurr(combined_img, amp):
-    medianB = cv2.medianBlur(combined_img , amp)
+    # Sicherstelle, dass kernel_size ungerade ist (Anforderung von medianBlur)
+    kernel_size = amp if amp % 2 == 1 else amp + 1
+    medianB = cv2.medianBlur(combined_img, kernel_size)
     return medianB
 
 # Kantenerkennung: 
@@ -263,13 +267,15 @@ def find_contours(edges):
     
 
 # Konturen Analysieren 
-def analysze_contour(contours, min_area = 1000):
+def analysze_contour(contours, min_area = 600):
+    """
+    Filter Konturen nach Fläche. Optimierter Wert für robustere und sensiblere Objekterkennung.
+    """
     valid_contours = []
     for contour in contours:
         area = cv2.contourArea(contour)
         if area > min_area:
             valid_contours.append(contour)
-        
     return valid_contours
 
 def save_contours(contours, path):
@@ -345,13 +351,9 @@ def save_centroids_to_json(centroids, path):
     print(f"Mittelpunkte gespeichert in: {output_json}")
     print(f"Anzahl der Mittelpunkte: {len(centroids)}")
 
+"""
 def load_centroids_from_json(path):
-    """
-    Lädt Momente aus JSON.
     
-    :param json_path: Pfad zur JSON-Datei
-    :return: Liste von Momenten
-    """
     json_path = path
     with open(json_path, "r") as f:
         centroids_list = json.load(f)
@@ -362,6 +364,54 @@ def load_centroids_from_json(path):
         centroids.append(np.array(centroid, dtype=np.int32))
 
     return centroids
+
+"""
+
+def load_centroids_from_json(path):
+    """
+    Lädt Zentroide aus einer JSON-Datei mit Format:
+        [
+          {"id": 0, "cx": 745, "cy": 285, "area": 7964.0},
+          ...
+        ]
+
+    :param path: Pfad zur JSON-Datei
+    :return: NumPy-Array der Form (N, 2) mit [cx, cy] Koordinaten
+    """
+    try:
+        with open(path, "r") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"JSON-Datei nicht gefunden: {path}")
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Fehler beim Parsen der JSON-Datei: {e}")
+
+    # Prüfe, ob data eine Liste ist
+    if not isinstance(data, list):
+        raise ValueError("JSON muss eine Liste von Zentroid-Objekten sein.")
+
+    # Extrahiere cx und cy aus jedem Objekt
+    centroids = []
+    for item in data:
+        if not isinstance(item, dict):
+            raise ValueError(f"Ungültiges Element in Liste: {item}")
+        if "cx" not in item or "cy" not in item:
+            raise ValueError(f"Koordinaten fehlen in Objekt: {item}")
+        try:
+            cx = int(item["cx"])
+            cy = int(item["cy"])
+            centroids.append([cx, cy])
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"Fehler beim Extrahieren von cx/cy: {item}. Fehler: {e}")
+
+    # Konvertiere in NumPy-Array
+    return np.array(centroids, dtype=np.int32)
+
+
+
+
+
+
 
 
 def draw_centroids(image, centroids, color=(0, 0, 255), radius=5):
@@ -389,17 +439,24 @@ def draw_centroids(image, centroids, color=(0, 0, 255), radius=5):
 def load_contours_from_json(path):
     """
     Lädt Konturen aus JSON.
+    Format: [{"id": 0, "contour": [[[x,y], ...]]}, ...]
     
-    :param json_path: Pfad zur JSON-Datei
+    :param path: Pfad zur JSON-Datei
     :return: Liste von Konturen
     """
-    json_path = path
-    with open(json_path, "r") as f:
+    with open(path, "r") as f:
         contours_list = json.load(f)
 
     # Konvertiere Liste in np.array
     contours = []
-    for contour in contours_list:
+    for item in contours_list:
+        # Falls Item ein Dictionary mit "contour" Schlüssel ist
+        if isinstance(item, dict) and "contour" in item:
+            contour = item["contour"]
+        else:
+            # Falls Item direkt die Kontur ist
+            contour = item
+        
         contours.append(np.array(contour, dtype=np.int32))
 
     return contours
@@ -441,7 +498,7 @@ def get_height_from_realsense(x, y, width=1280, height=720):
     try:
         # Pipeline starten
         pipeline.start(config)
-        print("✅ RealSense-Stream gestartet")
+        print("RealSense-Stream gestartet")
 
         # Warte auf Bilder
         frames = pipeline.wait_for_frames()
@@ -449,7 +506,7 @@ def get_height_from_realsense(x, y, width=1280, height=720):
         color_frame = frames.get_color_frame()
 
         if not depth_frame or not color_frame:
-            print("❌ Kein gültiges Bild erhalten")
+            print(" Kein gültiges Bild erhalten")
             return None
 
         # Tiefenbild in NumPy konvertieren
@@ -486,16 +543,16 @@ def draw_coordinate_system_to_moments(img_with_points, path_blockdata, path_cont
 
     if len(contours) > 0:
         print("Berechne und zeichne Koordinatensysteme für gefundene Blöcke...")
-        for i, id in enumerate(blockdata):
+        for i, block in enumerate(blockdata):
             try:
                 
                 
               
                 # Zeichne Koordinatensystem
-                center = blockdata['center']
-                angle = blockdata['angle']
-                main_axis_x = blockdata['main_axis_x']
-                main_axis_y = blockdata['main_axis_y']
+                center = block['center']
+                angle = block['angle']
+                main_axis_x = block['main_axis_x']
+                main_axis_y = block['main_axis_y']
                 
                 # Koordinatensystem-Länge
                 length = 40
