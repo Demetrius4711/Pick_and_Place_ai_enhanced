@@ -186,10 +186,21 @@ class BlockDetectionPipeline:
         return (a, b, c, d)
 
     def height_map_from_plane(self, depth_image, plane_params):
-        """Berechne pro-Pixel Höhe über der Ebene (in mm)."""
+        """Berechne pro-Pixel Höhe über der Ebene (in mm).
+        
+        Die Höhe ist immer positiv für Objekte, die näher zur Kamera sind als die Ebene.
+        Dies wird erreicht, indem der Normalenvektor konsistent zur Kamera zeigt (negativer Z-Anteil).
+        """
         if plane_params is None:
             return None
         a, b, c, d = plane_params
+        
+        # WICHTIG: Stelle sicher, dass die Normale zur Kamera zeigt (c sollte negativ sein,
+        # da die Kamera bei Z=0 ist und der Tisch bei positivem Z liegt)
+        # Wenn c > 0, flippe die gesamte Ebenengleichung
+        if c > 0:
+            a, b, c, d = -a, -b, -c, -d
+        
         calib = CoordinateConverter().calibration
         h, w = depth_image.shape
 
@@ -207,9 +218,13 @@ class BlockDetectionPipeline:
         height_map[ys, xs] = heights
         return height_map
 
-    def height_mask_from_plane(self, depth_image, plane_params, h_min=5, h_max=200,
-                               morph_kernel=(5,5), min_area=500):
-        """Erzeuge Binärmaske für Objekte mit Höhe in [h_min,h_max] über Tabelle."""
+    def height_mask_from_plane(self, depth_image, plane_params, h_min=12, h_max=200,
+                               morph_kernel=(7,7), min_area=1500):
+        """Erzeuge Binärmaske für Objekte mit Höhe in [h_min,h_max] über Tabelle.
+
+        Standardwerte sind strenger (höheres h_min, größeres morph_kernel und min_area),
+        um kleine Tischartefakte zu vermeiden.
+        """
         hm = self.height_map_from_plane(depth_image, plane_params)
         if hm is None:
             return None
@@ -218,7 +233,7 @@ class BlockDetectionPipeline:
         valid = ~np.isnan(hm)
         mask[valid & (hm >= h_min) & (hm <= h_max)] = 255
 
-        # Morphologische Nachbearbeitung
+        # Morphologische Nachbearbeitung (gröberes Kernel zur Eliminierung feiner Artefakte)
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, morph_kernel)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
@@ -306,7 +321,7 @@ class XArmBlockGripper:
             self.connect()
     
     def connect(self):
-        """Verbinde mit XArm6."""
+        """Verbinde mit XArm6 und initialisiere für Bewegung."""
         try:
             from xarm.wrapper import XArmAPI
             
@@ -316,9 +331,23 @@ class XArmBlockGripper:
             import time
             time.sleep(1)
             
-            # Aktiviere Arm
-            if self.arm.motion_enable() != 0:
-                print("⚠️  Fehler beim Aktivieren des Arms")
+            # Aktiviere Arm und setze Modus für Bewegung
+            code = self.arm.motion_enable(enable=True)
+            if code != 0:
+                print(f"⚠️  Fehler beim Aktivieren des Arms: {code}")
+            
+            # WICHTIG: set_mode(0) und set_state(0) sind erforderlich!
+            # Mode 0 = Position control mode
+            code = self.arm.set_mode(0)
+            if code != 0:
+                print(f"⚠️  Fehler beim Setzen des Modus: {code}")
+            
+            # State 0 = Arm bereit für Bewegung
+            code = self.arm.set_state(state=0)
+            if code != 0:
+                print(f"⚠️  Fehler beim Setzen des Status: {code}")
+            
+            time.sleep(0.5)  # Kurz warten bis Arm bereit
             
             print(f"✓ Verbunden mit XArm6 auf {self.ip_address}")
             self.print_arm_state()
@@ -358,14 +387,28 @@ class XArmBlockGripper:
         if not self.arm:
             print("Arm nicht verbunden")
             return False
-        
+
         try:
             print("🖐️  Öffne Greifer...")
-            self.arm.set_servo_angle_j(
-                [self.gripper_open_pos],
-                speed=self.gripper_speed,
-                wait=True
-            )
+            # Prüfe ob Gripper vorhanden
+            has_gripper = getattr(self.arm, 'has_gripper', None)
+            if has_gripper is not None and not has_gripper:
+                print("⚠️  Kein Gripper am Arm erkannt")
+            
+            # Setze Gripper-Modus und aktiviere Gripper
+            try:
+                self.arm.set_gripper_mode(0)
+                self.arm.set_gripper_enable(True)
+                self.arm.set_gripper_speed(self.gripper_speed)
+                code = self.arm.set_gripper_position(self.gripper_open_pos, wait=True)
+                if code != 0:
+                    print(f"⚠️  Gripper-Fehlercode: {code}")
+            except AttributeError:
+                # Fallback: einige SDK-Versionen bieten nur `set_gripper_position`
+                try:
+                    self.arm.set_gripper_position(self.gripper_open_pos)
+                except Exception:
+                    raise
             return True
         except Exception as e:
             print(f"Fehler beim Öffnen des Greifers: {e}")
@@ -376,14 +419,28 @@ class XArmBlockGripper:
         if not self.arm:
             print("Arm nicht verbunden")
             return False
-        
+
         try:
             print("🖐️  Schließe Greifer...")
-            self.arm.set_servo_angle_j(
-                [self.gripper_close_pos],
-                speed=self.gripper_speed,
-                wait=True
-            )
+            # Prüfe ob Gripper vorhanden
+            has_gripper = getattr(self.arm, 'has_gripper', None)
+            if has_gripper is not None and not has_gripper:
+                print("⚠️  Kein Gripper am Arm erkannt")
+            
+            # Setze Gripper-Modus und aktiviere Gripper
+            try:
+                self.arm.set_gripper_mode(0)
+                self.arm.set_gripper_enable(True)
+                self.arm.set_gripper_speed(self.gripper_speed)
+                code = self.arm.set_gripper_position(self.gripper_close_pos, wait=True)
+                if code != 0:
+                    print(f"⚠️  Gripper-Fehlercode: {code}")
+            except AttributeError:
+                # Fallback: einige SDK-Versionen bieten nur `set_gripper_position`
+                try:
+                    self.arm.set_gripper_position(self.gripper_close_pos)
+                except Exception:
+                    raise
             return True
         except Exception as e:
             print(f"Fehler beim Schließen des Greifers: {e}")
@@ -411,8 +468,10 @@ class XArmBlockGripper:
             
             print(f"➡️  Fahre zu Position: ({x:.1f}, {y:.1f}, {z:.1f})")
             
+            # XArm SDK erwartet separate x,y,z,roll,pitch,yaw Parameter
             self.arm.set_position(
-                [x, y, z, rx, ry, rz],
+                x=float(x), y=float(y), z=float(z),
+                roll=float(rx), pitch=float(ry), yaw=float(rz),
                 speed=self.move_speed,
                 wait=wait
             )
@@ -502,9 +561,12 @@ class XArmBlockGripper:
         """Fahre zu sicherer Home-Position."""
         print("\n🏠 Fahre zu Home-Position...")
         # Standard Home-Position für XArm6
-        home_pos = [0, 0, 400, 180, 0, 0]  # Senkrecht, 400 mm Höhe
         try:
-            self.arm.set_position(home_pos, speed=self.move_speed, wait=True)
+            self.arm.set_position(
+                x=0, y=0, z=400,
+                roll=180, pitch=0, yaw=0,
+                speed=self.move_speed, wait=True
+            )
             return True
         except Exception as e:
             print(f"Fehler: {e}")

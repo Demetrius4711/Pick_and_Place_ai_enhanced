@@ -28,11 +28,11 @@ def CamCall(S, filterdepth: tuple, enable_gripper=False, cobot_position=(0, 0, 0
     pipeline, config = cdf.Cam_Config()
     align = cdf.create_align_objekt()
     x, y = filterdepth
-    
+
     # Initialisiere Komponenten
     detection_pipeline = bg.BlockDetectionPipeline()
     gripper = None
-    
+
     if enable_gripper:
         print("🤖 Initialisiere XArm Gripper...")
         gripper = bg.XArmBlockGripper(enable_auto_connect=True)
@@ -47,7 +47,7 @@ def CamCall(S, filterdepth: tuple, enable_gripper=False, cobot_position=(0, 0, 0
             return None
 
         print(f"Kamera läuft für {S} Sekunden...")
-        if enable_gripper and gripper:
+        if enable_gripper:
             print("🤖 Greifen aktiviert - erkannte Blöcke werden automatisch gegriffen")
 
         start_time = time.time()
@@ -56,21 +56,38 @@ def CamCall(S, filterdepth: tuple, enable_gripper=False, cobot_position=(0, 0, 0
         last_combined_image = None
 
         while time.time() < end_time:
-            # Frames abrufen
-            depth_frame, color_frame = cdf.Input_Align(align, pipeline)
+            # Frames abrufen mit Multi-Frame Stacking für bessere Tiefenqualität
+            # Stacking: 5 Frames mit 33ms Abstand → ~165ms Latenz, füllt transiente Löcher
+            stacked_depth, color_frame = cdf.Input_Align_Stacked(align, pipeline, num_frames=5, wait_ms=33)
 
             # Prüfen, ob Frames gültig sind
-            if depth_frame is None or color_frame is None:
+            if stacked_depth is None or color_frame is None:
                 print("Keine gültigen Frames erhalten, versuche erneut...")
-                continue
-            time.sleep(0.5)
-
-            # Frames in Numpy Arrays konvertieren
-            depth_image, color_image = cdf.Convert_Inp_To_NP(depth_frame, color_frame)
+                # Fallback: einzelner Frame
+                depth_frame, color_frame = cdf.Input_Align(align, pipeline)
+                if depth_frame is None or color_frame is None:
+                    continue
+                depth_image, color_image = cdf.Convert_Inp_To_NP(depth_frame, color_frame)
+            else:
+                # Stacking erfolgreich - konvertiere mit zusätzlichem Inpainting
+                depth_image, color_image = cdf.Convert_Inp_To_NP(stacked_depth, color_frame, apply_filters=True)
 
             if depth_image is None or color_image is None:
                 print("Konvertierung fehlgeschlagen")
                 continue
+
+            # Quick-quality check: prüfe ob depth eine valide Varianz aufweist
+            try:
+                valid_depths = depth_image[depth_image>0]
+                if valid_depths.size > 0:
+                    std = float(valid_depths.std())
+                    mean_d = float(valid_depths.mean())
+                    hole_pct = 100.0 * (depth_image == 0).sum() / depth_image.size
+                    print(f"📏 Depth-Qualität: mean={mean_d:.0f}mm, std={std:.1f}mm, Löcher={hole_pct:.1f}%")
+                else:
+                    print("⚠️  Keine gültigen Tiefenpixel gefunden")
+            except Exception:
+                pass
 
             # Tiefenmaske erstellen
             depth_mask = cdf.Depth_filter(x, y, depth_image)
@@ -125,38 +142,41 @@ def CamCall(S, filterdepth: tuple, enable_gripper=False, cobot_position=(0, 0, 0
                     print(f"\n✓ Block erkannt: ID={block['id']}, Center={block['center']}, Angle={block['angle']:.1f}°")
                     
                     # Greife Block wenn aktiviert
-                    if enable_gripper and gripper and gripper.arm:
+                    if enable_gripper:
                         print(f"🎯 Greife Block {block['id']}...")
-                        
+
                         # Hole Center-Koordinaten
                         center = block['center']
                         if isinstance(center, (list, tuple)):
                             pixel_x, pixel_y = float(center[0]), float(center[1])
                         else:
                             pixel_x, pixel_y = center, center
-                        
+
                         # Hole Tiefenwert am Block-Mittelpunkt
                         try:
                             block_depth = int(depth_image[int(pixel_y), int(pixel_x)])
                         except:
                             block_depth = int((x + y) / 2)
-                        
-                        # Greife Block
-                        success = gripper.grasp_block(
-                            block_center_x=pixel_x,
-                            block_center_y=pixel_y,
-                            block_depth_mm=block_depth,
-                            cobot_x=cobot_position[0],
-                            cobot_y=cobot_position[1],
-                            cobot_z=cobot_position[2],
-                            lift_height=100
-                        )
-                        
-                        if success:
-                            print("✓ Block erfolgreich gegriffen!")
-                            gripper.move_to_safe_position()
+
+                            # Greife Block wenn Greifer verbunden ist
+                        if gripper and gripper.arm:
+                            success = gripper.grasp_block(
+                                block_center_x=pixel_x,
+                                block_center_y=pixel_y,
+                                block_depth_mm=block_depth,
+                                cobot_x=cobot_position[0],
+                                cobot_y=cobot_position[1],
+                                cobot_z=cobot_position[2],
+                                lift_height=100
+                            )
+
+                            if success:
+                                print("✓ Block erfolgreich gegriffen!")
+                                gripper.move_to_safe_position()
+                            else:
+                                print("✗ Greif-Operation fehlgeschlagen")
                         else:
-                            print("✗ Greif-Operation fehlgeschlagen")
+                            print("⚠️  Greifer nicht initialisiert oder nicht verbunden")
                             
             except FileNotFoundError:
                 pass
@@ -168,25 +188,27 @@ def CamCall(S, filterdepth: tuple, enable_gripper=False, cobot_position=(0, 0, 0
                 print("Benutzerabbruch")
                 break
 
-        # Pipeline stoppen
-        cdf.stop_pipeline(pipeline)
-        print("Pipeline gestoppt")
-        
+        # Pipeline stoppen (nur wenn echte Pipeline gestartet wurde)
+        if pipeline is not None:
+            cdf.stop_pipeline(pipeline)
+            print("Pipeline gestoppt")
+        else:
+            print("Simulation beendet")
+
         # Gripper trennen
         if gripper and gripper.arm:
             gripper.disconnect()
 
         # Rückgabe
-            return last_combined_image
-        else:
-            print("Kein gültiges Bild erfasst")
-            return None
+        return last_combined_image if last_combined_image is not None else None
 
     except KeyboardInterrupt:
         print("Programm durch Benutzerabbruch beendet")
-        cdf.stop_pipeline(pipeline)
+        if pipeline is not None:
+            cdf.stop_pipeline(pipeline)
         return None
     except Exception as e:
         print(f"Unerwarteter Fehler: {str(e)}")
-        cdf.stop_pipeline(pipeline)
+        if pipeline is not None:
+            cdf.stop_pipeline(pipeline)
         return None

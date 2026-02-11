@@ -2,7 +2,11 @@ import cv2
 import numpy as np
 import os
 import json
-import pyrealsense2 as rs
+# pyrealsense2 may be unavailable in test environments; import lazily
+try:
+    import pyrealsense2 as rs
+except Exception:
+    rs = None
 import time
 import CODE_RED_Orientierung as cdo
 
@@ -81,38 +85,178 @@ def start_pipeline(pipeline, config):
     return profile 
 
 # Input + align
-def Input_Align(align_objekt, pipeline):
-    frames = pipeline.wait_for_frames()
-    aligned_frames = align_objekt.process(frames)
- 
+def Input_Align(align_objekt, pipeline, max_tries=8, wait_ms=200):
+    """Warte robust auf valide Tiefe/Color-Frames.
 
-    depth_fr = aligned_frames.get_depth_frame()
-    color_fr = aligned_frames.get_color_frame()
-    return depth_fr, color_fr
+    Versucht bis zu `max_tries` mal, jeweils `wait_ms` ms, und gibt depth_frame, color_frame zurück.
+    """
+    tries = 0
+    while tries < max_tries:
+        frames = pipeline.wait_for_frames(timeout_ms=5000)
+        if align_objekt is not None:
+            aligned_frames = align_objekt.process(frames)
+        else:
+            aligned_frames = frames
+
+        depth_fr = aligned_frames.get_depth_frame()
+        color_fr = aligned_frames.get_color_frame()
+
+        if depth_fr and color_fr:
+            return depth_fr, color_fr
+
+        tries += 1
+        time.sleep(wait_ms / 1000.0)
+
+    # Rückgabe der zuletzt erhaltenen Frames (oder None)
+    try:
+        aligned_frames = align_objekt.process(frames)
+        return aligned_frames.get_depth_frame(), aligned_frames.get_color_frame()
+    except Exception:
+        return None, None
+
+
+# Multi-frame depth stacking for hole filling
+def Input_Align_Stacked(align_objekt, pipeline, num_frames=5, wait_ms=33):
+    """Capture multiple raw depth frames and return median-stacked depth + last color.
+    
+    This fills transient holes by taking the per-pixel median across multiple frames.
+    Latency: ~165ms for 5 frames at 33ms spacing.
+    
+    :param align_objekt: RealSense alignment object
+    :param pipeline: RealSense pipeline
+    :param num_frames: Number of frames to stack (default 5)
+    :param wait_ms: Wait time between frames in ms (default 33 = ~30fps)
+    :return: (stacked_depth_numpy, last_color_frame) or (None, None) on failure
+    """
+    raw_depths = []
+    last_color_fr = None
+    last_depth_fr = None  # Keep a reference to apply filters later
+    
+    for i in range(num_frames):
+        try:
+            frames = pipeline.wait_for_frames(timeout_ms=5000)
+            if align_objekt is not None:
+                aligned = align_objekt.process(frames)
+            else:
+                aligned = frames
+            
+            d = aligned.get_depth_frame()
+            c = aligned.get_color_frame()
+            
+            if d:
+                # Get raw depth data as numpy
+                depth_np = np.asanyarray(d.get_data()).astype(np.float32)
+                # Mark invalid pixels (0) as NaN for proper median calculation
+                depth_np[depth_np == 0] = np.nan
+                raw_depths.append(depth_np)
+                last_depth_fr = d
+            if c:
+                last_color_fr = c
+                
+            if i < num_frames - 1:  # Don't sleep after last frame
+                time.sleep(wait_ms / 1000.0)
+                
+        except Exception as e:
+            print(f"Frame {i+1}/{num_frames} fehlgeschlagen: {e}")
+            continue
+    
+    if len(raw_depths) == 0:
+        print("⚠️  Keine Depth-Frames für Stacking erhalten")
+        return None, last_color_fr
+    
+    # Median stack across all frames (ignores NaN = invalid pixels)
+    stacked = np.stack(raw_depths, axis=0)
+    with np.errstate(all='ignore'):  # Suppress warnings for all-NaN slices
+        median_depth = np.nanmedian(stacked, axis=0)
+    
+    # Convert back: NaN -> 0 (invalid), then to uint16
+    median_depth = np.nan_to_num(median_depth, nan=0.0)
+    median_depth = median_depth.astype(np.uint16)
+    
+    # Count how many holes were filled
+    original_zeros = int((raw_depths[0] != raw_depths[0]).sum())  # NaN count in first frame
+    final_zeros = int((median_depth == 0).sum())
+    print(f"📊 Depth-Stacking: {len(raw_depths)} Frames, Löcher: {original_zeros} → {final_zeros} (gefüllt: {original_zeros - final_zeros})")
+    
+    return median_depth, last_color_fr
 
 #Convert Input Frames (depth/ color) to Numpy Array
-def Convert_Inp_To_NP(depth_fr, color_fr):
+def Convert_Inp_To_NP(depth_fr, color_fr, apply_filters=True):
+    """Konvertiert RealSense Frames oder Numpy Arrays zu Numpy.
+    
+    :param depth_fr: RealSense depth frame ODER bereits gestacktes numpy array (uint16)
+    :param color_fr: RealSense color frame
+    :param apply_filters: Ob spatial/hole-filling Filter angewendet werden sollen (default True)
+    :return: (depth_im, color_im) als numpy arrays
+    """
     #abbruchfunktion wenn kein Frame
 
-    print(depth_fr, color_fr)
+    # Prüfe ob depth_fr bereits ein numpy array ist (von Input_Align_Stacked)
+    depth_is_numpy = isinstance(depth_fr, np.ndarray)
+    
     if depth_fr is None:
         print("depth_fr is none")
         color_im = np.asanyarray(color_fr.get_data())
-        return color_im
+        return None, color_im
     elif color_fr is None:
         print("color_fr is none")
-        depth_im = np.asanyarray(depth_fr.get_data())
-        return depth_im
-    elif not depth_fr is None and not color_fr is None:
-        print("color+depth available")
-     #normale umwandlung
-        print("normale umwandlung INP to NP")
-        depth_im = np.asanyarray(depth_fr.get_data())
+        if depth_is_numpy:
+            depth_im = depth_fr
+        else:
+            depth_im = np.asanyarray(depth_fr.get_data())
+        return depth_im, None
+    else:
+        # Beide vorhanden
+        if depth_is_numpy:
+            # Depth kommt bereits als numpy (von Stacking) - nur spatial+hole filter auf Kopie
+            depth_im = depth_fr.copy()
+            
+            # Optional: Zusätzliche Morphologie-basierte Lückenfüllung auf gestacktem Depth
+            if apply_filters:
+                try:
+                    # Verwende OpenCV inpainting für verbleibende Löcher
+                    mask_holes = (depth_im == 0).astype(np.uint8)
+                    if mask_holes.sum() > 0 and mask_holes.sum() < depth_im.size * 0.5:  # Max 50% Löcher
+                        # Inpaint mit Telea-Algorithmus (schnell, gut für kleine Löcher)
+                        depth_float = depth_im.astype(np.float32)
+                        depth_inpainted = cv2.inpaint(depth_float, mask_holes, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
+                        depth_im = depth_inpainted.astype(np.uint16)
+                        print(f"  Inpainting: {mask_holes.sum()} Löcher gefüllt")
+                except Exception as e:
+                    print(f"  Inpainting übersprungen: {e}")
+        else:
+            # Klassischer Pfad: RealSense Frame → Filter → Numpy
+            # Versuche Realsense-Filter (spatial, hole filling) anzuwenden, falls verfügbar
+            # HINWEIS: temporal_filter entfernt - wird durch Median-Stacking ersetzt
+            if apply_filters:
+                try:
+                    if rs is not None:
+                        try:
+                            # Hole Filter-Objekte (kein temporal - stacking macht das besser)
+                            spatial = rs.spatial_filter()
+                            hole = rs.hole_filling_filter()
+                            
+                            # Konfiguriere für aggressiveres Hole-Filling
+                            try:
+                                hole.set_option(rs.option.holes_fill, 2)  # 2 = fill from all 8 neighbors
+                            except:
+                                pass
+
+                            # Wende sie sequenziell an (depth_fr ist ein Frame)
+                            depth_fr = spatial.process(depth_fr)
+                            depth_fr = hole.process(depth_fr)
+                        except Exception as e:
+                            # manche SDK-Versionen oder Frame-Typen unterstützen Filter evtl. nicht
+                            print(f"Warnung: Depth-Filter konnten nicht angewendet werden: {e}")
+                except Exception:
+                    pass
+
+            # normale Umwandlung
+            depth_im = np.asanyarray(depth_fr.get_data())
+        
         color_im = np.asanyarray(color_fr.get_data())
-        print("before convert return")
+        # Depth in mm (RealSense liefert mm wenn Z16)
         return depth_im, color_im
-    else: 
-        print("Bilder konnten nicht umgewandelt werden")
 
 # Depth filter zum Ausschluss bestimmter tiefen 
 # Filter Pick up: 0-300
@@ -267,15 +411,88 @@ def find_contours(edges):
     
 
 # Konturen Analysieren 
-def analysze_contour(contours, min_area = 600):
+def analysze_contour(contours, min_area = 600, min_solidity=0.75, min_extent=0.45, aspect_ratio_range=(0.3, 3.0), allow_vertices=None, length_ratio_range=(1.0,3.1), min_saturation=30, color_image=None):
     """
-    Filter Konturen nach Fläche. Optimierter Wert für robustere und sensiblere Objekterkennung.
+    Erweitertes Konturen-Filtering mit Kontur-Glättung:
+      - Mindestfläche (min_area)
+      - Solidity (area / convex_hull_area) >= min_solidity
+      - Extent (area / bounding_rect_area) >= min_extent
+      - Aspect ratio (w/h) in range
+      - Längenverhältnis (long/short) in range
+      - Mindest-Sättigung (min_saturation) um graue Flächen auszuschließen
+      - Anzahl approximierter Polygon-Ecken in allow_vertices (None = deaktiviert)
+
+    :param color_image: Optionales BGR-Bild zur Berechnung der mittleren Sättigung
+    :param allow_vertices: Tuple erlaubter Eckenzahlen oder None um Filter zu deaktivieren
     """
     valid_contours = []
+
+    # Precompute HSV if needed
+    hsv = None
+    if color_image is not None:
+        try:
+            hsv = cv2.cvtColor(color_image, cv2.COLOR_BGR2HSV)
+        except Exception:
+            hsv = None
+
     for contour in contours:
-        area = cv2.contourArea(contour)
-        if area > min_area:
-            valid_contours.append(contour)
+        # Glätte Kontur mit approxPolyDP für robustere Metriken
+        peri = cv2.arcLength(contour, True)
+        approx = cv2.approxPolyDP(contour, 0.015 * peri, True)  # 1.5% Toleranz
+        
+        # Berechne Area auf geglätteter Kontur
+        area = cv2.contourArea(approx)
+        if area < min_area:
+            continue
+
+        # Convex hull & solidity (auf geglätteter Kontur)
+        hull = cv2.convexHull(approx)
+        hull_area = cv2.contourArea(hull) if hull is not None else 0
+        if hull_area <= 0:
+            continue
+        solidity = float(area) / hull_area
+        if solidity < min_solidity:
+            continue
+
+        # Bounding rect & extent (auf geglätteter Kontur)
+        x, y, w, h = cv2.boundingRect(approx)
+        bbox_area = max(1, w * h)
+        extent = float(area) / bbox_area
+        if extent < min_extent:
+            continue
+
+        # Aspect ratio
+        aspect = float(w) / float(h) if h > 0 else 0
+        if aspect < aspect_ratio_range[0] or aspect > aspect_ratio_range[1]:
+            continue
+
+        # Length ratio (longer side / shorter side)
+        long_side = max(w, h)
+        short_side = max(1, min(w, h))
+        length_ratio = float(long_side) / float(short_side)
+        if length_ratio < length_ratio_range[0] or length_ratio > length_ratio_range[1]:
+            continue
+
+        # Vertex count filter (optional - nur wenn allow_vertices gesetzt)
+        if allow_vertices is not None:
+            if len(approx) not in allow_vertices:
+                continue
+
+        # Saturation check (exclude grayish areas)
+        if hsv is not None:
+            mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+            cv2.drawContours(mask, [approx], -1, 255, -1)
+            sat_vals = hsv[:,:,1][mask==255]
+            if sat_vals.size > 0:
+                mean_sat = float(np.mean(sat_vals))
+            else:
+                mean_sat = 0.0
+            if mean_sat < min_saturation:
+                continue
+
+        # Speichere geglättete Kontur statt Original
+        valid_contours.append(approx)
+
     return valid_contours
 
 def save_contours(contours, path):

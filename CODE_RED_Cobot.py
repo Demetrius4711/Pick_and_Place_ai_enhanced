@@ -1,9 +1,14 @@
 import json
 import time
-from xarm import XArmAPI
+# xarm SDK is optional for simulations; import if available
+try:
+    from xarm import XArmAPI
+except Exception:
+    XArmAPI = None
 import time
 import CODE_RED_Orientierung as cdo
 import CODE_RED_FKT as cdf
+from coord_calc import CoordinateConverter
 
 # Bot-only Funktionen
 
@@ -45,10 +50,23 @@ def bot_stop(arm):
     else:
         print("bot is already offline")
 
-def bot_move_to_pickup(arm, speed):
-    arm.arm.set_servo_angle(angle=[180, 0, 0, 0, 0, 0], speed=speed, is_radian=False, wait=True)
-    #x,y,z,rx,ry,rz,speed=100, acc= 50
-    arm.set_position(0,470,400,0,0,0)
+def bot_move_to_pickup(arm, speed=100):
+    """Bewege den Arm in eine Pickup-Startposition.
+
+    :param arm: XArmAPI-Instanz
+    :param speed: Geschwindigkeit für Servo-/Position-Befehle
+    """
+    try:
+        # Setze Servo-Winkel robust (einige SDK-Versionen erlauben named args)
+        arm.set_servo_angle([180, 0, 0, 0, 0, 0], speed=speed, is_radian=False, wait=True)
+    except Exception as e:
+        print(f"Warnung: set_servo_angle fehlgeschlagen: {e}")
+
+    try:
+        # Fahre zu einer sicheren Pickup-Position über dem Tisch
+        arm.set_position(0, 470, 400, 0, 0, 0, speed=speed, wait=True)
+    except Exception as e:
+        print(f"Warnung: set_position fehlgeschlagen: {e}")
 
 def claw_controll(arm, setclaw):
     status_gripper = arm.get_gripper_status()
@@ -112,21 +130,98 @@ def transform_coordinates(coords, arm):
 Needs real world testing
 '''
 
-def drive_to_block(arm, x,y,z, path):
+def drive_to_block(arm, x, y, z, path):
+    """Fahre zu (x,y,z) und setze die Greifer-Rotation basierend auf gespeicherter Rotation.
+
+    :param arm: XArmAPI-Instanz
+    :param x,y,z: Zielkoordinaten in mm
+    :param path: Pfad zur Rotation (JSON)
+    """
     rotation = cdo.load_rotation_from_json(path)
-    arm.set_position(x,y,z,0,180,0)
-    angles = arm.get_servo_angle()
-    arm.set_servo_angle=[angles[0],angles[1] , angles[2], angles[3], angles[4], rotation]
+
+    try:
+        arm.set_position(x, y, z, 0, 180, 0, wait=True)
+    except Exception as e:
+        print(f"Warnung: set_position fehlgeschlagen: {e}")
+
+    try:
+        angles = arm.get_servo_angle()
+        new_angles = [angles[0], angles[1], angles[2], angles[3], angles[4], rotation]
+        arm.set_servo_angle(new_angles, is_radian=False, wait=True)
+    except Exception as e:
+        print(f"Warnung: servo-angle setzen fehlgeschlagen: {e}")
 
 
-def grip_block(arm):
-    height = cdf.get_height_from_realsense()
-    cords_at_moment = arm.get_position()
-    new_height = cords_at_moment - (height +10)
-    arm.set_position(cords_at_moment[0], cords_at_moment[1], new_height,cords_at_moment[3],cords_at_moment[4],cords_at_moment[5] )
-    claw_controll(arm, 290)
-    time.sleep(2)
-    arm.set_position(cords_at_moment[0], cords_at_moment[1], height,cords_at_moment[3],cords_at_moment[4],cords_at_moment[5] )
+def pick_and_lift_block(arm, x, y, z, approach_offset=50, grip_pos=290, lift_height=100, speed=200):
+    """Greife Block an (x,y,z) und hebe ihn an.
+
+    :param arm: XArmAPI-Instanz
+    :param x,y,z: Ziel-Koordinaten in mm (Roboter-/Welt-Referenz)
+    :param approach_offset: mm über Block zum Anfahren
+    :param grip_pos: Gripper-Position zum Schließen
+    :param lift_height: mm zum Anheben nach dem Greifen
+    :param speed: Bewegungs-Geschwindigkeit
+    :return: True bei Erfolg
+    """
+    if arm is None:
+        print("Fehler: Arm ist None")
+        return False
+
+    # 1) Fahre über den Block
+    try:
+        arm.set_position(x, y, z + approach_offset, 0, 180, 0, speed=speed, wait=True)
+    except Exception as e:
+        print(f"Fehler beim Anfahren über Block: {e}")
+        return False
+
+    # 2) Senke ab
+    try:
+        arm.set_position(x, y, z, 0, 180, 0, speed=max(10, int(speed/2)), wait=True)
+    except Exception as e:
+        print(f"Fehler beim Absenken: {e}")
+        return False
+
+    # Kurze Pause
+    time.sleep(0.5)
+
+    # 3) Greife
+    try:
+        claw_controll(arm, grip_pos)
+    except Exception as e:
+        print(f"Fehler beim Greifen: {e}")
+        return False
+
+    time.sleep(1)
+
+    # 4) Hebe an
+    try:
+        arm.set_position(x, y, z + lift_height, 0, 180, 0, speed=speed, wait=True)
+    except Exception as e:
+        print(f"Fehler beim Anheben: {e}")
+        return False
+
+    return True
+
+
+def grip_block(arm, x=None, y=None, grip_pos=290, lift_height=100):
+    """Wrapper: Ermittelt Höhe per RealSense (falls x,y gegeben) und greift das Objekt.
+
+    Verwendung: grip_block(arm, x=640, y=360)
+    """
+    if x is None or y is None:
+        print("Fehler: Bitte Ziel-Koordinaten x und y angeben")
+        return False
+
+    # Hole Tiefe vom Sensor (in mm)
+    z = cdf.get_height_from_realsense(int(x), int(y))
+    if z is None:
+        print("Fehler: Tiefe konnte nicht ermittelt werden")
+        return False
+
+    return pick_and_lift_block(arm, x, y, z, approach_offset=50, grip_pos=grip_pos, lift_height=lift_height)
+
+
+
 
     
 

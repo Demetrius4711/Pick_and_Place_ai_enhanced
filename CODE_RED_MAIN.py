@@ -3,10 +3,6 @@ import CODE_RED_FKT as cdf
 import proc_pipe as pp
 import cam_pipeline as cp 
 
-# Case = cdf.imgOrReal()
-
-#cdf.clear_json_file()
-
 # Starte Pipeline mit automatischem Greifen
 cp.CamCall(
     S=50,                           # Dauer in Sekunden
@@ -23,4 +19,5 @@ cp.CamCall(
 #    Frame = cdf.Single_Frame_input()
 #   conturenbild = cdp.SingleFrameProcessing(Frame)
 #  cdf.show_img(conturenbild)
+
 
