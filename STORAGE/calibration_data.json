@@ -1,0 +1,12 @@
+{
+  "timestamp": "2026-02-12 17:04:59",
+  "intrinsics": {
+    "fx": 907.2629,
+    "fy": 905.8973,
+    "cx": 647.4119,
+    "cy": 378.7072,
+    "width": 1280,
+    "height": 720
+  },
+  "note": "Nur Intrinsics — Transformation muss noch kalibriert werden"
+}

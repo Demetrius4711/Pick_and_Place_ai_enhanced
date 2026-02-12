@@ -309,9 +309,9 @@ class XArmBlockGripper:
         self.gripper_speed = 2000
         self.gripper_force = 500
         
-        # Bewegungs-Parameter
-        self.move_speed = 200          # mm/s
-        self.move_acceleration = 500   # mm/s²
+        # Bewegungs-Parameter (langsam & sicher)
+        self.move_speed = 50           # mm/s
+        self.move_acceleration = 100   # mm/s²
         
         # Greif-Position Offsets (relativ zum Block-Mittelpunkt)
         self.grasp_height_above = 30   # mm über dem Block
@@ -330,6 +330,10 @@ class XArmBlockGripper:
             # Warte bis Arm bereit ist
             import time
             time.sleep(1)
+            
+            # Fehler aus vorherigen Läufen bereinigen
+            self.arm.clean_error()
+            self.arm.clean_warn()
             
             # Aktiviere Arm und setze Modus für Bewegung
             code = self.arm.motion_enable(enable=True)
@@ -369,6 +373,28 @@ class XArmBlockGripper:
             self.arm.disconnect()
             print("Verbindung getrennt")
     
+    def get_current_position(self):
+        """Lese aktuelle Cobot-Position aus Roboter-Feedback.
+        
+        :return: (x, y, z) Tuple oder (0, 0, 0) falls Fehler
+        """
+        if not self.arm:
+            print("⚠️  Arm nicht verbunden - kann Position nicht auslesen")
+            return (0, 0, 0)
+        
+        try:
+            position = self.arm.position
+            if position and len(position) >= 3:
+                cobot_x, cobot_y, cobot_z = float(position[0]), float(position[1]), float(position[2])
+                print(f"✓ Aktuelle Cobot-Position aus Feedback: X={cobot_x:.1f}, Y={cobot_y:.1f}, Z={cobot_z:.1f}")
+                return (cobot_x, cobot_y, cobot_z)
+            else:
+                print("⚠️  Position ungültig")
+                return (0, 0, 0)
+        except Exception as e:
+            print(f"⚠️  Fehler beim Auslesen der Position: {e}")
+            return (0, 0, 0)
+    
     def print_arm_state(self):
         """Zeige Arm-Status."""
         if not self.arm:
@@ -387,28 +413,21 @@ class XArmBlockGripper:
         if not self.arm:
             print("Arm nicht verbunden")
             return False
-
+        import time
         try:
             print("🖐️  Öffne Greifer...")
-            # Prüfe ob Gripper vorhanden
-            has_gripper = getattr(self.arm, 'has_gripper', None)
-            if has_gripper is not None and not has_gripper:
-                print("⚠️  Kein Gripper am Arm erkannt")
-            
-            # Setze Gripper-Modus und aktiviere Gripper
-            try:
-                self.arm.set_gripper_mode(0)
-                self.arm.set_gripper_enable(True)
-                self.arm.set_gripper_speed(self.gripper_speed)
-                code = self.arm.set_gripper_position(self.gripper_open_pos, wait=True)
-                if code != 0:
-                    print(f"⚠️  Gripper-Fehlercode: {code}")
-            except AttributeError:
-                # Fallback: einige SDK-Versionen bieten nur `set_gripper_position`
-                try:
-                    self.arm.set_gripper_position(self.gripper_open_pos)
-                except Exception:
-                    raise
+            self.arm.set_gripper_mode(0)
+            self.arm.set_gripper_enable(True)
+            self.arm.set_gripper_speed(self.gripper_speed)
+            code = self.arm.set_gripper_position(self.gripper_open_pos, wait=True)
+            if code != 0:
+                print(f"⚠️  Gripper open code={code}")
+            time.sleep(0.5)
+            # WICHTIG: Arm-Modus nach Gripper-Befehl wiederherstellen
+            self.arm.set_mode(0)
+            self.arm.set_state(0)
+            time.sleep(0.3)
+            print("      ✓ Greifer offen, Arm-Modus wiederhergestellt")
             return True
         except Exception as e:
             print(f"Fehler beim Öffnen des Greifers: {e}")
@@ -419,28 +438,21 @@ class XArmBlockGripper:
         if not self.arm:
             print("Arm nicht verbunden")
             return False
-
+        import time
         try:
             print("🖐️  Schließe Greifer...")
-            # Prüfe ob Gripper vorhanden
-            has_gripper = getattr(self.arm, 'has_gripper', None)
-            if has_gripper is not None and not has_gripper:
-                print("⚠️  Kein Gripper am Arm erkannt")
-            
-            # Setze Gripper-Modus und aktiviere Gripper
-            try:
-                self.arm.set_gripper_mode(0)
-                self.arm.set_gripper_enable(True)
-                self.arm.set_gripper_speed(self.gripper_speed)
-                code = self.arm.set_gripper_position(self.gripper_close_pos, wait=True)
-                if code != 0:
-                    print(f"⚠️  Gripper-Fehlercode: {code}")
-            except AttributeError:
-                # Fallback: einige SDK-Versionen bieten nur `set_gripper_position`
-                try:
-                    self.arm.set_gripper_position(self.gripper_close_pos)
-                except Exception:
-                    raise
+            self.arm.set_gripper_mode(0)
+            self.arm.set_gripper_enable(True)
+            self.arm.set_gripper_speed(self.gripper_speed)
+            code = self.arm.set_gripper_position(self.gripper_close_pos, wait=True)
+            if code != 0:
+                print(f"⚠️  Gripper close code={code}")
+            time.sleep(0.5)
+            # WICHTIG: Arm-Modus nach Gripper-Befehl wiederherstellen
+            self.arm.set_mode(0)
+            self.arm.set_state(0)
+            time.sleep(0.3)
+            print("      ✓ Greifer geschlossen, Arm-Modus wiederhergestellt")
             return True
         except Exception as e:
             print(f"Fehler beim Schließen des Greifers: {e}")
@@ -466,15 +478,33 @@ class XArmBlockGripper:
                 ry = ry if ry is not None else current_pos[4]
                 rz = rz if rz is not None else current_pos[5]
             
-            print(f"➡️  Fahre zu Position: ({x:.1f}, {y:.1f}, {z:.1f})")
+            print(f"➡️  Fahre zu Position: ({x:.1f}, {y:.1f}, {z:.1f}) | Rotation: ({rx:.1f}, {ry:.1f}, {rz:.1f})")
+            
+            # Sicherstellen dass Arm bereit ist
+            self._ensure_ready()
             
             # XArm SDK erwartet separate x,y,z,roll,pitch,yaw Parameter
-            self.arm.set_position(
+            code = self.arm.set_position(
                 x=float(x), y=float(y), z=float(z),
                 roll=float(rx), pitch=float(ry), yaw=float(rz),
                 speed=self.move_speed,
+                mvacc=self.move_acceleration,
                 wait=wait
             )
+            
+            if code != 0:
+                print(f"⚠️  set_position code={code}, versuche Error-Clear + Retry...")
+                self._ensure_ready()
+                code = self.arm.set_position(
+                    x=float(x), y=float(y), z=float(z),
+                    roll=float(rx), pitch=float(ry), yaw=float(rz),
+                    speed=self.move_speed,
+                    mvacc=self.move_acceleration,
+                    wait=wait
+                )
+                if code != 0:
+                    print(f"❌ Bewegung fehlgeschlagen (code={code})")
+                    return False
             
             return True
             
@@ -482,16 +512,39 @@ class XArmBlockGripper:
             print(f"Fehler bei Bewegung: {e}")
             return False
     
+    def _ensure_ready(self):
+        """Stellt sicher, dass der Arm bereit für Bewegungen ist.
+        Bereinigt Fehler und setzt Modus/State falls nötig."""
+        if not self.arm:
+            return
+        import time
+        # Prüfe ob Arm im Fehlerzustand
+        err_code = self.arm.error_code
+        warn_code = self.arm.warn_code
+        state = self.arm.state
+        
+        if err_code != 0 or warn_code != 0 or state not in (0, 1):
+            print(f"  🔧 Arm-Status: error={err_code}, warn={warn_code}, state={state} → bereinige...")
+            self.arm.clean_error()
+            self.arm.clean_warn()
+            self.arm.motion_enable(enable=True)
+            self.arm.set_mode(0)
+            self.arm.set_state(state=0)
+            time.sleep(0.5)
+    
     def grasp_block(self, block_center_x, block_center_y, block_depth_mm, 
-                    cobot_x=0, cobot_y=0, cobot_z=0, lift_height=100):
+                    cobot_x=0, cobot_y=0, cobot_z=0, lift_height=100,
+                    block_angle=0.0):
         """
         Greife einen Block und hebe ihn an.
+        Der Greifer richtet sich nach der erkannten Block-Orientierung aus.
         
         :param block_center_x: Block-Mittelpunkt X (Pixel)
         :param block_center_y: Block-Mittelpunkt Y (Pixel)
         :param block_depth_mm: Block-Tiefe vom Sensor (mm)
         :param cobot_x, cobot_y, cobot_z: Aktuelle Cobot-Position
         :param lift_height: Höhe zum Hochheben (mm)
+        :param block_angle: Erkannter Block-Winkel in Grad (aus minAreaRect)
         
         :return: True bei Erfolg
         """
@@ -503,43 +556,97 @@ class XArmBlockGripper:
         print("🎯 Starte Block-Greif-Sequenz")
         print("=" * 60)
         
+        import time
         try:
-            # Schritt 1: Konvertiere Bildkoordinaten zu Weltkoordinaten
-            print("\n[1/5] Konvertiere Koordinaten...")
+            # Arm in sauberen Zustand versetzen
+            self._ensure_ready()
+            
+            # Startposition merken (zum Zurückfahren am Ende)
+            start_pos = self.arm.position  # [x, y, z, rx, ry, rz]
+            print(f"      Startposition: ({start_pos[0]:.1f}, {start_pos[1]:.1f}, {start_pos[2]:.1f})")
+            
+            # Greifer-Orientierung berechnen
+            # RX=180 (nach unten schauen), RY=0
+            # block_angle = Orientierung der LANGEN Achse
+            # +90° damit Greifklauen QUER zur langen Achse greifen
+            grasp_rx = 180.0
+            grasp_ry = 0.0
+            grasp_rz = block_angle + 90.0
+            
+            # Greifer-Symmetrie: normiere auf [-90°, 90°]
+            while grasp_rz > 90:
+                grasp_rz -= 180
+            while grasp_rz < -90:
+                grasp_rz += 180
+            
+            print(f"      Block-Winkel (lange Achse): {block_angle:.1f}°")
+            print(f"      Greifer-RZ (quer + Symmetrie): {grasp_rz:.1f}°")
+            
+            # Konvertiere Bildkoordinaten zu Weltkoordinaten
+            print("\n[0/5] Konvertiere Koordinaten...")
             world_x, world_y, world_z = self.converter.pixel_to_world(
                 block_center_x, block_center_y, block_depth_mm,
                 cobot_x, cobot_y, cobot_z
             )
             print(f"      Block-Position: ({world_x:.1f}, {world_y:.1f}, {world_z:.1f})")
             
-            # Schritt 2: Fahre über dem Block
-            print("\n[2/5] Fahre über dem Block...")
-            grasp_height = world_z - self.grasp_height_above
-            if not self.move_to_position(world_x, world_y, grasp_height):
+            # Sicherheitscheck: Z darf nicht zu tief sein
+            if world_z < -10:
+                print(f"❌ Z-Wert {world_z:.1f} mm zu niedrig — Abbruch (Kollisionsgefahr)!")
                 return False
             
-            # Schritt 3: Öffne Greifer
-            print("\n[3/5] Öffne Greifer...")
+            # Schritt 1: Öffne Greifer ZUERST (bevor sich der Arm bewegt)
+            print("\n[1/5] Öffne Greifer...")
             if not self.open_gripper():
+                print("❌ Greifer konnte nicht geöffnet werden")
                 return False
             
-            # Schritt 4: Greife Block
-            print("\n[4/5] Senke Greifer und greife Block...")
-            if not self.move_to_position(world_x, world_y, world_z):
+            # Schritt 2: Fahre über dem Block (sichere Höhe) MIT Orientierung
+            print("\n[2/5] Fahre über dem Block (sichere Höhe)...")
+            approach_height = max(world_z + self.safe_height, 100)
+            if not self.move_to_position(world_x, world_y, approach_height,
+                                         rx=grasp_rx, ry=grasp_ry, rz=grasp_rz):
+                print("❌ Konnte nicht über Block fahren")
                 return False
             
-            # Kurze Pause vor dem Greifen
-            import time
-            time.sleep(0.5)
+            # Schritt 3: Senke auf Greif-Annäherung (knapp über Block)
+            print(f"\n[3/5] Senke auf {self.grasp_height_above}mm über Block...")
+            grasp_approach_z = world_z + self.grasp_height_above
+            if not self.move_to_position(world_x, world_y, grasp_approach_z,
+                                         rx=grasp_rx, ry=grasp_ry, rz=grasp_rz):
+                print("❌ Konnte nicht auf Annäherungshöhe senken")
+                return False
+            
+            time.sleep(0.3)
+            
+            # Schritt 4: Senke auf Block-Oberfläche und greife
+            print("\n[4/5] Senke auf Block und greife...")
+            if not self.move_to_position(world_x, world_y, world_z,
+                                         rx=grasp_rx, ry=grasp_ry, rz=grasp_rz):
+                print("❌ Konnte nicht auf Block-Höhe senken")
+                return False
+            
+            time.sleep(0.3)
             
             if not self.close_gripper():
+                print("❌ Greifer konnte nicht geschlossen werden")
                 return False
             
+            time.sleep(0.5)
+            
             # Schritt 5: Hebe Block an
-            print(f"\n[5/5] Hebe Block um {lift_height} mm an...")
-            lift_position_z = grasp_height - lift_height
-            if not self.move_to_position(world_x, world_y, lift_position_z):
+            print(f"\n[5/6] Hebe Block um {lift_height} mm an...")
+            lift_position_z = world_z + lift_height
+            if not self.move_to_position(world_x, world_y, lift_position_z,
+                                         rx=grasp_rx, ry=grasp_ry, rz=grasp_rz):
+                print("❌ Konnte Block nicht anheben")
                 return False
+            
+            # Schritt 6: Zurück zur Startposition
+            print(f"\n[6/6] Fahre zurück zur Startposition...")
+            if not self.move_to_position(start_pos[0], start_pos[1], start_pos[2],
+                                         rx=start_pos[3], ry=start_pos[4], rz=start_pos[5]):
+                print("⚠️  Konnte nicht zur Startposition zurückfahren")
             
             print("\n✓ Block erfolgreich gegriffen und angehoben!")
             print("=" * 60 + "\n")
@@ -560,17 +667,7 @@ class XArmBlockGripper:
     def move_to_safe_position(self):
         """Fahre zu sicherer Home-Position."""
         print("\n🏠 Fahre zu Home-Position...")
-        # Standard Home-Position für XArm6
-        try:
-            self.arm.set_position(
-                x=0, y=0, z=400,
-                roll=180, pitch=0, yaw=0,
-                speed=self.move_speed, wait=True
-            )
-            return True
-        except Exception as e:
-            print(f"Fehler: {e}")
-            return False
+        return self.move_to_position(0, 0, 400, rx=180, ry=0, rz=0)
 
 
 def demo_pipeline():

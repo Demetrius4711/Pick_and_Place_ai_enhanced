@@ -6,6 +6,8 @@ Die Kamera hat einen Offset von 70 mm in negative Richtung (Z-Richtung).
 
 import numpy as np
 import cv2
+import json
+import os
 
 
 class CameraCalibration:
@@ -26,11 +28,12 @@ class CameraCalibration:
         self.image_width = 1280
         self.image_height = 720
         
-        # Kamera-Offset relativ zur Cobot-Base
-        # Die Kamera hat einen Offset von 70 mm in NEGATIVE Richtung
-        self.camera_offset_x = 0.0    # mm
-        self.camera_offset_y = 0.0    # mm
-        self.camera_offset_z = -70.0  # mm (NEGATIV!)
+        # Kamera-Offset (kalibriert per Offset-Messung 2026-02-12)
+        # Gemessen bei Robot-TCP (235.8, 243.3, 299.1), Tiefe 456mm
+        # Formel: world = cam_3d + offset + cobot_pos
+        self.camera_offset_x = -151.0  # mm (gemessen: cam_x=150.9 → robot_x=235.8)
+        self.camera_offset_y = -239.0  # mm (gemessen: cam_y=238.6 → robot_y=243.3)
+        self.camera_offset_z = 456.0   # mm (gemessen: depth=456 → robot_z=299.1)
         
         # Rotationsmatrix der Kamera relativ zur Cobot-Base (optional)
         # Annahme: Kamera schaut senkrecht nach unten (Z-Achse)
@@ -58,12 +61,74 @@ class CoordinateConverter:
     Konvertierung zwischen Bildkoordinaten und Weltkoordinaten.
     """
     
-    def __init__(self, calibration=None):
+    def __init__(self, calibration=None, auto_load=True):
         """
         :param calibration: CameraCalibration Objekt (oder None für Standard)
+        :param auto_load: Automatisch Kalibrierung aus STORAGE/ laden falls vorhanden
         """
         self.calibration = calibration if calibration else CameraCalibration()
-    
+        self._transform_R = None   # 3×3 Rotations-/Skalierungsmatrix
+        self._transform_t = None   # 3-Vektor Translation
+        self._calibrated = False
+
+        if auto_load:
+            default_path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "STORAGE", "calibration_data.json"
+            )
+            if os.path.exists(default_path):
+                self.load_calibration(default_path)
+
+    def load_calibration(self, filepath):
+        """Lade Kalibrierungsdaten (R, t, Intrinsics) aus JSON.
+
+        Die Datei wird von scripts/calibrate_transform.py erzeugt.
+        Format: { transform: { R: [[...]], t: [...] }, intrinsics: { fx, fy, cx, cy } }
+        """
+        try:
+            with open(filepath) as f:
+                data = json.load(f)
+        except Exception as e:
+            print(f"⚠️  Kalibrierung nicht ladbar: {e}")
+            return False
+
+        if 'transform' not in data:
+            # Nur Intrinsics vorhanden — trotzdem laden (echte Kamerawerte)
+            if 'intrinsics' in data:
+                intr = data['intrinsics']
+                self.calibration.fx = intr.get('fx', self.calibration.fx)
+                self.calibration.fy = intr.get('fy', self.calibration.fy)
+                self.calibration.cx = intr.get('cx', self.calibration.cx)
+                self.calibration.cy = intr.get('cy', self.calibration.cy)
+                print(f"✓ Kamera-Intrinsics geladen (fx={self.calibration.fx:.1f}, "
+                      f"fy={self.calibration.fy:.1f}, cx={self.calibration.cx:.1f}, "
+                      f"cy={self.calibration.cy:.1f})")
+                print("  ⚠️  Keine Transformation — nutze manuelle Offsets")
+            return False
+
+        self._transform_R = np.array(data['transform']['R'])  # 3×3
+        self._transform_t = np.array(data['transform']['t'])   # 3
+
+        # Intrinsics aktualisieren (echte Werte von der Kamera)
+        if 'intrinsics' in data:
+            intr = data['intrinsics']
+            self.calibration.fx = intr.get('fx', self.calibration.fx)
+            self.calibration.fy = intr.get('fy', self.calibration.fy)
+            self.calibration.cx = intr.get('cx', self.calibration.cx)
+            self.calibration.cy = intr.get('cy', self.calibration.cy)
+
+        self._calibrated = True
+        acc = data.get('accuracy', {})
+        ts = data.get('timestamp', '?')
+        print(f"✓ Kalibrierung geladen ({ts}, "
+              f"Fehler: ∅{acc.get('mean_error_mm', '?')}mm, "
+              f"max {acc.get('max_error_mm', '?')}mm)")
+        return True
+
+    @property
+    def is_calibrated(self):
+        return self._calibrated
+
     def pixel_to_world(self, pixel_x, pixel_y, depth_mm, cobot_x=0, cobot_y=0, cobot_z=0):
         """
         Konvertiere Bildkoordinaten (Pixel) zu Weltkoordinaten.
@@ -77,31 +142,30 @@ class CoordinateConverter:
         
         :return: (world_x, world_y, world_z) - Weltkoordinaten in mm
         """
+        # ── Kalibrierte Transformation (wenn vorhanden) ──
+        if self._calibrated:
+            norm_x = (pixel_x - self.calibration.cx) / self.calibration.fx
+            norm_y = (pixel_y - self.calibration.cy) / self.calibration.fy
+            cam_3d = np.array([norm_x * depth_mm, norm_y * depth_mm, float(depth_mm)])
+            offset = self._transform_R @ cam_3d + self._transform_t
+            return (offset[0] + cobot_x, offset[1] + cobot_y, offset[2] + cobot_z)
+
+        # ── Fallback: manuelle Offsets (ohne Kalibrierung) ──
         # Schritt 1: Normalisierte Bildkoordinaten berechnen
         norm_x = (pixel_x - self.calibration.cx) / self.calibration.fx
         norm_y = (pixel_y - self.calibration.cy) / self.calibration.fy
         
         # Schritt 2: 3D-Punkt in Kamera-Koordinaten berechnen
-        # Kamera-Koordinaten: Z zeigt nach vorne (in die Szene)
         cam_x = norm_x * depth_mm
         cam_y = norm_y * depth_mm
         cam_z = depth_mm
         
-        # Schritt 3: In Weltkoordinaten transformieren (Rotation + Offset)
-        # Annahme: Kamera schaut senkrecht nach unten (Z-Achse)
-        # Die Rotation ist Identität, nur Translation
-        world_x_camera_frame = cam_x
-        world_y_camera_frame = cam_y
-        world_z_camera_frame = cam_z
-        
-        # Schritt 4: Kamera-Offset anwenden
-        # Der Offset ist relativ zur Cobot-Base
-        world_x = world_x_camera_frame + self.calibration.camera_offset_x
-        world_y = world_y_camera_frame + self.calibration.camera_offset_y
-        world_z = world_z_camera_frame + self.calibration.camera_offset_z
+        # Schritt 3+4: Kamera-Offset anwenden
+        world_x = cam_x + self.calibration.camera_offset_x
+        world_y = cam_y + self.calibration.camera_offset_y
+        world_z = self.calibration.camera_offset_z - cam_z
         
         # Schritt 5: Cobot-Position addieren
-        # Die Koordinaten sind relativ zur Kamera, addiere die Cobot-Position
         final_x = world_x + cobot_x
         final_y = world_y + cobot_y
         final_z = world_z + cobot_z
@@ -126,13 +190,13 @@ class CoordinateConverter:
         cam_y = world_y - cobot_y
         cam_z = world_z - cobot_z
         
-        # Kamera-Offset zurückrechnen
+        # Kamera-Offset zurückrechnen (X/Y)
         cam_x -= self.calibration.camera_offset_x
         cam_y -= self.calibration.camera_offset_y
-        cam_z -= self.calibration.camera_offset_z
         
-        # Tiefe ist die Z-Komponente
-        depth_mm = cam_z
+        # Z invertieren: depth = camera_offset_z - cam_z
+        # (Umkehrung von: world_z = camera_offset_z - depth)
+        depth_mm = self.calibration.camera_offset_z - cam_z
         
         if depth_mm <= 0:
             return None, None, None  # Punkt ist hinter der Kamera

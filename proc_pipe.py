@@ -11,14 +11,18 @@ from typing import Tuple, Dict
 
 
 
-def img_processing(color_image, depth_image=None, depth_mask=None):
+def img_processing(color_image, depth_image=None, depth_mask=None, enable_gripper=False, gripper=None, cobot_position=(0, 0, 0)):
     """
-    Verarbeitet das Bild: Filter → Kantendetection → Konturen → Orientierung
-    Tiefenmaske wird am Ende angewendet um das Sichtfeld einzuschränken
+    Verarbeitet das Bild: Filter → Kantendetection → Konturen → Orientierung → Greifen
+    Tiefenmaske wird VOR der Kantendetection als Vorfilter angewendet,
+    sodass nur Bereiche mit gültiger Objekthöhe verarbeitet werden.
     
     :param color_image: Farbbild
-    :param depth_image: Tiefenbild (optional, für Anzeige)
-    :param depth_mask: Tiefenmaske (optional, wird am Ende auf Konturen angewendet)
+    :param depth_image: Tiefenbild (optional, für Tiefenkanten)
+    :param depth_mask: Tiefenmaske (optional, wird als Vorfilter auf Farbbild angewendet)
+    :param enable_gripper: Aktiviere automatisches Greifen (True/False)
+    :param gripper: XArmBlockGripper-Instanz (optional)
+    :param cobot_position: Aktuelle Cobot-Position (x, y, z)
     """
     # Verwende color_image statt combined für Klarheit
     combined = color_image
@@ -29,6 +33,23 @@ def img_processing(color_image, depth_image=None, depth_mask=None):
     
     #save original
     original_combined = combined.copy()
+
+    # ===== DEPTH-MASKE ALS VORFILTER =====
+    # Maske auf Farbbild anwenden BEVOR Filter und Kantendetection laufen
+    # Nur Bereiche mit gültiger Objekthöhe bleiben erhalten
+    if depth_mask is not None:
+        if depth_mask.dtype == bool:
+            mask_pre = depth_mask.astype(np.uint8) * 255
+        else:
+            mask_pre = depth_mask.astype(np.uint8)
+        
+        # Maske leicht dilatieren um Randpixel der Objekte nicht abzuschneiden
+        dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        mask_pre = cv2.dilate(mask_pre, dilate_kernel, iterations=2)
+        
+        # Farbbild maskieren: Bereiche ohne Objekthöhe werden schwarz
+        combined = cv2.bitwise_and(combined, combined, mask=mask_pre)
+        print(f"  Depth-Vorfilter: {np.count_nonzero(mask_pre)}/{mask_pre.size} Pixel aktiv ({100.0*np.count_nonzero(mask_pre)/mask_pre.size:.1f}%)")
 
     #Implementierung der Automatischen Filteroptimierung
     
@@ -64,7 +85,6 @@ def img_processing(color_image, depth_image=None, depth_mask=None):
     path_blockdata = "/home/cobot-2/Desktop/PR3/Pick-and-Place/STORAGE/block_info.json"
     try: 
         # Canny-Schwellen: niedrigere Werte für bessere Block-Erkennung
-        # Tests zeigten dass 20/60 deutlich mehr Konturen findet als adaptive Werte
         gray_for_canny = cv2.cvtColor(CLAHE_Combined, cv2.COLOR_BGR2GRAY) if len(CLAHE_Combined.shape) == 3 else CLAHE_Combined
         
         # Feste niedrige Schwellen für robuste Kantenerkennung
@@ -86,23 +106,19 @@ def img_processing(color_image, depth_image=None, depth_mask=None):
             if depth_image is not None:
                 valid_depth_pct = 100.0 * np.count_nonzero(depth_image) / depth_image.size
                 if valid_depth_pct > 50.0:
-                    # depth_image is uint16 in mm; compute Laplacian and threshold
                     d = depth_image.astype('float32')
-                    # Set invalid pixels (0) to NaN to avoid edge artifacts at holes
                     d[depth_image == 0] = np.nan
                     lap = cv2.Laplacian(d, cv2.CV_32F)
                     lap_abs = np.abs(lap)
-                    # Use lower percentile and cap threshold to reasonable value
                     valid_lap = lap_abs[~np.isnan(lap_abs) & (lap_abs > 0)]
                     if valid_lap.size > 0:
-                        thr = min(500.0, np.percentile(valid_lap, 85))  # Cap at 500mm gradient
+                        thr = min(500.0, np.percentile(valid_lap, 85))
                     else:
                         thr = 50.0
                     depth_edges = (lap_abs >= max(10.0, thr * 0.3)).astype('uint8') * 255
                     depth_edges = np.nan_to_num(depth_edges, nan=0).astype('uint8')
                     depth_edges_vis = depth_edges
                     
-                    # Use OR instead of AND to preserve color edges AND add depth edges
                     edges = cv2.bitwise_or(edges, depth_edges)
                     print(f"  Depth-edge integration: {valid_depth_pct:.1f}% valid, thr={thr:.1f}, added {np.count_nonzero(depth_edges)} depth-edge pixels")
                 else:
@@ -113,38 +129,31 @@ def img_processing(color_image, depth_image=None, depth_mask=None):
         contours = cdf.find_contours(edges)
         ChSum +=1
 
-        # Save debug images: edges, depth_edges and pre-filter contours
+        # Save debug images
         results_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'STORAGE', 'debug', 'results'))
         os.makedirs(results_dir, exist_ok=True)
         try:
-            # edges normalize for saving
             edges_vis = (edges.astype(np.uint8))
             cv2.imwrite(os.path.join(results_dir, 'edges_debug.png'), edges_vis)
             if depth_edges_vis is not None:
                 cv2.imwrite(os.path.join(results_dir, 'depth_edges_debug.png'), depth_edges_vis)
-            # draw all contours (pre-filter)
             pre_contour_img = combined.copy()
             cv2.drawContours(pre_contour_img, contours, -1, (255,0,0), 1)
             cv2.imwrite(os.path.join(results_dir, 'contours_pre_filter.png'), pre_contour_img)
         except Exception:
             pass
 
-        # Relaxierte Filter für robustere Erkennung bei verrauschten Konturen
-        # min_solidity: 0.72→0.55, min_extent: 0.45→0.35, allow_vertices=None (deaktiviert)
         contours_analysis = cdf.analysze_contour(contours, min_area=400, min_solidity=0.55, min_extent=0.35, aspect_ratio_range=(0.3,3.5), allow_vertices=None, length_ratio_range=(1.0,3.5), min_saturation=20, color_image=CLAHE_Combined)
         ChSum +=1
         
-        # NEUE LOGIK: Tiefenmaske am Ende anwenden um Konturen zu filtern
+        # Tiefenmaske am Ende anwenden um Konturen zu filtern
         if depth_mask is not None:
-            # Robustere Prüfung: nicht nur Schwerpunkt, sondern tatsächliche Überlappung
-            # Normiere die Tiefenmaske auf uint8 (0/255)
             if depth_mask.dtype == bool:
                 mask_u8 = (depth_mask.astype(np.uint8) * 255)
             else:
                 mask_u8 = (depth_mask.astype(np.uint8))
 
-            # Scoring-Funktion für Konturen
-            def score_contour(c: np.ndarray, depth_img: np.ndarray, mask_u8: np.ndarray) -> dict:
+            def score_contour(c, depth_img, mask_u8):
                 feat = {}
                 area = int(cv2.contourArea(c))
                 feat['area'] = area
@@ -156,7 +165,6 @@ def img_processing(color_image, depth_image=None, depth_mask=None):
                 feat['extent'] = float(area) / max(1, w * h)
                 feat['aspect'] = float(w) / float(h) if h > 0 else 0.0
 
-                # Depth stats inside contour
                 contour_mask = np.zeros(mask_u8.shape, dtype=np.uint8)
                 cv2.drawContours(contour_mask, [c], -1, 255, -1)
                 if depth_img is not None:
@@ -175,18 +183,15 @@ def img_processing(color_image, depth_image=None, depth_mask=None):
                 feat['overlap_pixels'] = int(cv2.countNonZero(overlap))
                 feat['overlap_ratio'] = float(feat['overlap_pixels']) / float(max(1, area))
 
-                # Estimate physical width/height in mm using camera calibration
                 try:
                     from coord_calc import CoordinateConverter
                     calib = CoordinateConverter().calibration
-                    # estimate using bounding box pixel size at depth mean
                     feat['est_w_mm'] = (float(w) * feat['depth_mean']) / calib.fx if feat['depth_mean']>0 else 0.0
                     feat['est_h_mm'] = (float(h) * feat['depth_mean']) / calib.fy if feat['depth_mean']>0 else 0.0
                 except Exception:
                     feat['est_w_mm'] = 0.0
                     feat['est_h_mm'] = 0.0
 
-                # Heuristisches Scoring (gewichtet)
                 a_norm = min(1.0, area / 20000.0)
                 s = feat['solidity']
                 e = feat['extent']
@@ -197,7 +202,6 @@ def img_processing(color_image, depth_image=None, depth_mask=None):
                 score = (0.28 * a_norm) + (0.23 * s) + (0.14 * e) + (0.10 * aspect_score) + (0.10 * depth_consistency) + (0.10 * overlap_score) + (0.05 * min(1.0, feat['est_w_mm']/100.0))
                 feat['score'] = float(score)
 
-                # Physische Größen-Filter (Defaults, können durch UI gespeichert werden in results/filters_config.json)
                 results_dir_local = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'STORAGE', 'debug', 'results'))
                 cfg_path = os.path.join(results_dir_local, 'filters_config.json')
                 min_w, max_w, min_h, max_h = 10.0, 500.0, 10.0, 500.0
@@ -212,14 +216,10 @@ def img_processing(color_image, depth_image=None, depth_mask=None):
                 except Exception:
                     pass
 
-                # Überprüfe die geschätzten physischen Maße
                 if (feat['est_w_mm'] > 0 and (feat['est_w_mm'] < min_w or feat['est_w_mm'] > max_w)) or \
                    (feat['est_h_mm'] > 0 and (feat['est_h_mm'] < min_h or feat['est_h_mm'] > max_h)):
-                    # außerhalb erlaubter physischer Größe → ablehnen
                     feat['accepted'] = False
-                    # sänke Score leicht als Indikator
                     feat['score'] = float(min(feat['score'], 0.5))
-
                 else:
                     feat['accepted'] = feat['score'] >= 0.65
 
@@ -231,10 +231,8 @@ def img_processing(color_image, depth_image=None, depth_mask=None):
                 feats['id'] = idx
                 scored.append((contour, feats))
 
-            # Filter nach Score
             filtered_contours = [c for c, f in scored if f['accepted']]
 
-            # Speichere Scoring CSV und Overlay
             results_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'STORAGE', 'debug', 'results'))
             os.makedirs(results_dir, exist_ok=True)
             csv_path = os.path.join(results_dir, 'detection_scores.csv')
@@ -244,12 +242,8 @@ def img_processing(color_image, depth_image=None, depth_mask=None):
                 writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
                 writer.writeheader()
                 for c, f in scored:
-                    # include est_w_mm/est_h_mm in CSV
                     row = {k: f.get(k, '') for k in fieldnames}
-                    row['est_w_mm'] = f.get('est_w_mm','')
-                    row['est_h_mm'] = f.get('est_h_mm','')
                     writer.writerow(row)
-                    # overlay drawing
                     M = cv2.moments(c)
                     if M.get('m00',0) != 0:
                         cx = int(M['m10']/M['m00'])
@@ -258,7 +252,6 @@ def img_processing(color_image, depth_image=None, depth_mask=None):
                         cx, cy = 0, 0
                     color = (0,255,0) if f['accepted'] else (0,0,255)
                     cv2.drawContours(overlay, [c], -1, color, 2)
-                    # annotate with score + estimated width
                     text = f"{f['score']:.2f} {int(f.get('est_w_mm',0))}mm"
                     cv2.putText(overlay, text, (cx-20, cy), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
 
@@ -269,7 +262,6 @@ def img_processing(color_image, depth_image=None, depth_mask=None):
         
         cdf.save_contours(contours_analysis, path_contours)
         ChSum +=1
-        #contours_f_JSON = cdf.load_contours_from_json(path_contours)
         ChSum += 1
         momentencalc = cdf.calculate_centroids(contours_analysis)
         ChSum += 1
@@ -288,57 +280,213 @@ def img_processing(color_image, depth_image=None, depth_mask=None):
 
     
     '''
-    Anzeige und Zeichnung der einzelnen zwischenstufen + Zeichenfunktionen
-    Angezeit werden: 
-    Filterstufen: RAW, Closed, Biliteral, Median, CLAH, Edges, Contours
+    Anzeige: Ein kombiniertes Debug-Fenster (2x2 Grid)
+    Oben links:  Original + erkannte Konturen (grün) + Block-IDs
+    Oben rechts: Kantenbild (Edges)
+    Unten links: Tiefenmaske als Overlay
+    Unten rechts: Bild mit Koordinatensystem
     '''
-    try:
-        cv2.imshow("RAW", combined)
-        cv2.imshow("Done Filter", MedBlur_Combined)
-        cv2.imshow("Edges", edges)
-        
-        # Zeige Tiefenmaske wenn vorhanden
-        if depth_mask is not None:
-            # Konvertiere zu uint8 für Anzeige (0-255)
-            mask_display = (depth_mask.astype(np.float32) / depth_mask.max() * 255).astype(np.uint8) if depth_mask.max() > 0 else depth_mask.astype(np.uint8)
-            cv2.imshow("Tiefenmaske", mask_display)
-            
-    except Exception as e:
-        print("Fehler in der Ausgabe von _RAW_, _Done_Filter_, _Edges_ oder _Tiefenmaske_")
+    tile_h, tile_w = 360, 640
+    img_with_system = original_combined  # Fallback für Greif-Logik
     
+    # --- Oben links: Original + Konturen ---
     try:
+        tile_tl = original_combined.copy()
         if len(contours_analysis) > 0:
-            contour_img = combined.copy()
-            cv2.drawContours(contour_img, contours_analysis, -1, (0, 255, 0), 2)
+            cv2.drawContours(tile_tl, contours_analysis, -1, (0, 255, 0), 2)
+            for i, c in enumerate(contours_analysis):
+                M = cv2.moments(c)
+                if M.get('m00', 0) != 0:
+                    cx = int(M['m10'] / M['m00'])
+                    cy = int(M['m01'] / M['m00'])
+                    cv2.circle(tile_tl, (cx, cy), 6, (0, 0, 255), -1)
+                    cv2.putText(tile_tl, f"#{i}", (cx + 10, cy - 5),
+                              cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+            cv2.putText(tile_tl, f"Bloecke: {len(contours_analysis)}", (10, 30),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
             print(f"Gefundene Konturen: {len(contours_analysis)}")
-            cdf.save_contours(contours)
         else:
-            contour_img = combined.copy()
-            cv2.imshow('Konturen', combined)
+            cv2.putText(tile_tl, "Keine Bloecke", (10, 30),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
             print("Keine Konturen gefunden")
-    except Exception as e:
-        print("in der konturenanzeige ist was schiefgelaufen")
+        tile_tl = cv2.resize(tile_tl, (tile_w, tile_h))
+    except Exception:
+        tile_tl = np.zeros((tile_h, tile_w, 3), dtype=np.uint8)
+        cv2.putText(tile_tl, "Konturen N/A", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
     
+    # --- Oben rechts: Kanten (Edges) ---
     try:
+        edges_color = cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
+        cv2.putText(edges_color, "Edges (Canny+Depth)", (10, 30),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+        tile_tr = cv2.resize(edges_color, (tile_w, tile_h))
+    except Exception:
+        tile_tr = np.zeros((tile_h, tile_w, 3), dtype=np.uint8)
+        cv2.putText(tile_tr, "Edges N/A", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+    
+    # --- Unten links: Tiefenmaske als Overlay ---
+    try:
+        if depth_mask is not None:
+            if depth_mask.max() > 0:
+                mask_vis = (depth_mask.astype(np.float32) / depth_mask.max() * 255).astype(np.uint8)
+            else:
+                mask_vis = depth_mask.astype(np.uint8)
+            mask_color = np.zeros((mask_vis.shape[0], mask_vis.shape[1], 3), dtype=np.uint8)
+            mask_color[:, :, 1] = mask_vis  # Grüner Kanal
+            bg = (original_combined * 0.3).astype(np.uint8)
+            mask_overlay = cv2.addWeighted(bg, 1.0, mask_color, 0.7, 0)
+            cv2.putText(mask_overlay, "Tiefenmaske", (10, 30),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            tile_bl = cv2.resize(mask_overlay, (tile_w, tile_h))
+        else:
+            tile_bl = np.zeros((tile_h, tile_w, 3), dtype=np.uint8)
+            cv2.putText(tile_bl, "Keine Tiefenmaske", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (128, 128, 128), 2)
+    except Exception:
+        tile_bl = np.zeros((tile_h, tile_w, 3), dtype=np.uint8)
+        cv2.putText(tile_bl, "Maske N/A", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+    
+    # --- Unten rechts: Bild mit Koordinatensystem ---
+    try:
+        contour_img = original_combined.copy()
+        if len(contours_analysis) > 0:
+            cv2.drawContours(contour_img, contours_analysis, -1, (0, 255, 0), 2)
+            cdf.save_contours(contours)
         img_with_points = cdf.draw_centroids(contour_img, momentencalc)
-        cv2.imshow("img mit Mittelpunkten", img_with_points)
-    except Exception as e:
-        print("in der Momentendarstellung ist was schiefgelaufen")
-
-    try:
         img_with_system = cdf.draw_coordinate_system_to_moments(img_with_points, path_blockdata, path_contours)
-        cv2.imshow("Bild mit Koordinaten", img_with_system)
-    except Exception as e:
-        print("Koordinatensysteme konnten nicht gezeichnet werden")
-
+        cv2.putText(img_with_system, "Koordinaten", (10, 30),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
+        tile_br = cv2.resize(img_with_system, (tile_w, tile_h))
+    except Exception:
+        tile_br = np.zeros((tile_h, tile_w, 3), dtype=np.uint8)
+        cv2.putText(tile_br, "Koordinaten N/A", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+        img_with_system = original_combined
     
+    # --- 2x2 Grid zusammenbauen und anzeigen ---
+    top_row = np.hstack((tile_tl, tile_tr))
+    bottom_row = np.hstack((tile_bl, tile_br))
+    debug_view = np.vstack((top_row, bottom_row))
+    cv2.imshow("Debug View", debug_view)
+
+    '''
+    ===== GREIF-LOGIK =====
+    Lade erkannte Blöcke und greife wenn aktiviert
+    '''
+    if enable_gripper:
+        try:
+            with open(path_blockdata, "r") as f:
+                block_data = json.load(f)
+            
+            if block_data and len(block_data) > 0:
+                block = block_data[0]
+                print(f"\n✓ Block erkannt: ID={block['id']}, Center={block['center']}, Angle={block['angle']:.1f}°")
+                
+                print(f"🎯 Block {block['id']} erkannt - starte Greif-Vorbereitung...")
+
+                # ===== VALIDIERUNGEN =====
+                center = block['center']
+                if not isinstance(center, (list, tuple)) or len(center) < 2:
+                    print(f"⚠️  Ungültige Block-Center-Format: {center}")
+                    return img_with_system
+                
+                try:
+                    pixel_x, pixel_y = float(center[0]), float(center[1])
+                except (ValueError, TypeError):
+                    print(f"⚠️  Konvertierung von Pixel-Koordinaten fehlgeschlagen")
+                    return img_with_system
+                
+                # Prüfe Pixel-Grenzen
+                if not (0 <= pixel_x < 1280) or not (0 <= pixel_y < 720):
+                    print(f"⚠️  Pixel-Koordinaten außerhalb Bildgrenzen: ({pixel_x}, {pixel_y})")
+                    return img_with_system
+                
+                # Hole Tiefenwert am Block-Mittelpunkt
+                try:
+                    block_depth = int(depth_image[int(pixel_y), int(pixel_x)])
+                except (IndexError, ValueError):
+                    print(f"⚠️  Fehler beim Auslesen der Tiefe")
+                    return img_with_system
+                
+                # Prüfe Tiefenwert-Gültigkeit
+                if block_depth <= 0 or block_depth > 2000:
+                    print(f"⚠️  Ungültiger Tiefenwert: {block_depth} mm (erwartet 0-2000mm)")
+                    return img_with_system
+                
+                # ===== PREVIEW-FUNKTION =====
+                current_cobot_pos = gripper.get_current_position() if gripper and gripper.arm else cobot_position
+                world_x, world_y, world_z = gripper.converter.pixel_to_world(
+                    pixel_x, pixel_y, block_depth,
+                    current_cobot_pos[0], current_cobot_pos[1], current_cobot_pos[2]
+                )
+                
+                print(f"\n{'='*60}")
+                print(f"GREIF-VORSCHAU für Block {block['id']}")
+                print(f"{'='*60}")
+                print(f"Pixel-Koordinaten:  ({pixel_x:.1f}, {pixel_y:.1f})")
+                print(f"Tiefenwert:         {block_depth} mm")
+                print(f"Winkel (Rotation):  {block['angle']:.1f}°")
+                print(f"\nAktuelle Cobot-Pos: ({current_cobot_pos[0]:.1f}, {current_cobot_pos[1]:.1f}, {current_cobot_pos[2]:.1f})")
+                print(f"Ziel-Weltkoords:    ({world_x:.1f}, {world_y:.1f}, {world_z:.1f})")
+                print(f"Greif-Höhe (über):  {gripper.grasp_height_above} mm")
+                print(f"Anhebe-Höhe:        100 mm")
+                print(f"{'='*60}")
+                
+                # Zeige Frame mit Block-Rechteck
+                try:
+                    preview_frame = original_combined.copy()
+                    if 'width' in block and 'height' in block:
+                        w, h = int(block['width']), int(block['height'])
+                        x1 = int(pixel_x - w/2)
+                        y1 = int(pixel_y - h/2)
+                        x2 = int(pixel_x + w/2)
+                        y2 = int(pixel_y + h/2)
+                        cv2.rectangle(preview_frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
+                        cv2.circle(preview_frame, (int(pixel_x), int(pixel_y)), 10, (0, 255, 0), -1)
+                        cv2.putText(preview_frame, f"Block {block['id']}", (x1, y1-10), 
+                                  cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+                    cv2.imshow("Block Greif-Vorschau", preview_frame)
+                except Exception as e:
+                    print(f"⚠️  Fehler beim Anzeigen Vorschau: {e}")
+                
+                print(f"\n🤖 Greife Block {block['id']} automatisch in 2 Sekunden...")
+                print(f"   (Drücke 'q' im Bildfenster zum Abbrechen)")
+                key = cv2.waitKey(2000) & 0xFF
+                if key == ord('q'):
+                    print("Abgebrochen")
+                    cv2.destroyWindow("Block Greif-Vorschau")
+                    return img_with_system
+                
+                cv2.destroyWindow("Block Greif-Vorschau")
+                
+                # ===== GREIF-SEQUENZ =====
+                if gripper and gripper.arm:
+                    print("Starte Greif-Sequenz...")
+                    success = gripper.grasp_block(
+                        block_center_x=pixel_x,
+                        block_center_y=pixel_y,
+                        block_depth_mm=block_depth,
+                        cobot_x=current_cobot_pos[0],
+                        cobot_y=current_cobot_pos[1],
+                        cobot_z=current_cobot_pos[2],
+                        lift_height=100,
+                        block_angle=block.get('angle', 0.0)
+                    )
+
+                    if success:
+                        print("✓ Block erfolgreich gegriffen!")
+                    else:
+                        print("✗ Greif-Operation fehlgeschlagen")
+                else:
+                    print("⚠️  Greifer nicht initialisiert oder nicht verbunden")
+                    
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            print(f"Fehler beim Greifen: {e}")
+            import traceback
+            traceback.print_exc()
 
     '''
     Speichern und Rückgabe
     '''
 
     return img_with_system
-
-
-
-

@@ -101,13 +101,25 @@ def calculate_block_orientation_vektor(contours_analys, path_json_moments):
 
             # Berechne minimales umschließendes Rechteck
             rect = cv2.minAreaRect(contour)
-            width, height = rect[1]
+            rect_w, rect_h = rect[1]
             angle = rect[2]
 
-            # Winkelkorrektur
-            corrected_angle = 90 + angle if angle < -45 else angle
+            # OpenCV 4.5.1+ : minAreaRect gibt angle in [0°, 90°)
+            # angle ist relativ zur "width"-Kante, die NICHT zwingend die lange Seite ist.
+            # Korrektur: Winkel soll die LANGE Achse des Blocks beschreiben.
+            if rect_w < rect_h:
+                # Width ist die kurze Seite → drehe 90° damit Winkel die lange Seite trackt
+                corrected_angle = angle + 90.0
+                width = rect_h   # Lange Seite
+                height = rect_w  # Kurze Seite
+            else:
+                corrected_angle = angle
+                width = rect_w
+                height = rect_h
+            # corrected_angle ∈ [0°, 180°) = Orientierung der langen Block-Achse im Bild
+            # 0° = horizontal, 90° = vertikal
 
-            # Hauptachsen-Vektor
+            # Hauptachsen-Vektor (im Bild-Koordinatensystem)
             angle_rad = np.radians(corrected_angle)
             main_axis_x = np.cos(angle_rad)
             main_axis_y = np.sin(angle_rad)

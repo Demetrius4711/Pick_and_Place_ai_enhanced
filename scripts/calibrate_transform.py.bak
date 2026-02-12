@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""
+Kalibrierungsscript: Kamera-Koordinaten → Roboter-Koordinaten
+
+Ablauf:
+  1. Kamera nimmt Bild auf, erkennt Block (Pixel, Tiefe, Winkel)
+  2. Berechnet Weltkoordinaten mit aktuellem pixel_to_world
+  3. Du fährst den Roboter manuell (Panel) auf den Block-Mittelpunkt
+  4. Script liest echte Roboter-Position aus
+  5. Wiederholen an 3-5 verschiedenen Positionen
+  6. Script berechnet die richtige Transformation
+
+Starten: python scripts/calibrate_transform.py
+"""
+
+import sys
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import cv2
+import numpy as np
+import json
+import time
+import CODE_RED_FKT as cdf
+import block_gripper as bg
+from coord_calc import CoordinateConverter
+
+
+def capture_single_frame():
+    """Nimmt ein einzelnes Bild auf und gibt color + depth zurück."""
+    pipeline, config = cdf.Cam_Config()
+    align = cdf.create_align_objekt()
+    profile = cdf.start_pipeline(pipeline, config)
+
+    if profile is None:
+        print("❌ Kamera konnte nicht gestartet werden!")
+        return None, None
+
+    # Warmup: ein paar Frames verwerfen
+    for _ in range(5):
+        cdf.Input_Align(align, pipeline)
+        time.sleep(0.1)
+
+    # Echtes Bild aufnehmen
+    depth_fr, color_fr = cdf.Input_Align(align, pipeline)
+    depth_im, color_im = cdf.Convert_Inp_To_NP(depth_fr, color_fr)
+
+    pipeline.stop()
+    return color_im, depth_im
+
+
+def select_block_manually(color_im, depth_im):
+    """Zeigt das Bild an und lässt den User ein Rechteck um den Block zeichnen.
+    Innerhalb des Rechtecks wird der Winkel per Kantenerkennung bestimmt.
+    
+    :return: dict mit Pixel-Center, Tiefe, Winkel oder None
+    """
+    print("\n  📌 Zeichne ein Rechteck um den Block (Maus: klicken + ziehen)")
+    print("     ENTER/SPACE = bestätigen, C = nochmal, ESC = abbrechen")
+    
+    # selectROI: (x, y, w, h) des gezeichneten Rechtecks
+    roi = cv2.selectROI("Block markieren", color_im, fromCenter=False, showCrosshair=True)
+    cv2.destroyWindow("Block markieren")
+    
+    rx, ry, rw, rh = int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])
+    if rw < 10 or rh < 10:
+        print("  ⚠️  Rechteck zu klein oder abgebrochen!")
+        return None
+    
+    # Mittelpunkt des markierten Bereichs
+    cx = rx + rw // 2
+    cy = ry + rh // 2
+    
+    # Tiefe am Mittelpunkt (Durchschnitt über kleinen Bereich für Stabilität)
+    d_region = depth_im[max(0,cy-5):cy+5, max(0,cx-5):cx+5]
+    valid_depths = d_region[d_region > 0]
+    if len(valid_depths) == 0:
+        print("  ⚠️  Keine gültige Tiefe am Mittelpunkt!")
+        depth_val = 0
+    else:
+        depth_val = int(np.median(valid_depths))
+    
+    # Winkel bestimmen: Kantenerkennung NUR im ROI
+    roi_img = color_im[ry:ry+rh, rx:rx+rw]
+    gray = cv2.cvtColor(roi_img, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blurred, 30, 80)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
+    
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    
+    angle = 0.0
+    width, height = float(rw), float(rh)
+    best_contour = None
+    
+    if contours:
+        # Nimm die größte Kontur im ROI
+        biggest = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(biggest) > 100:
+            rect = cv2.minAreaRect(biggest)
+            rect_w, rect_h = rect[1]
+            angle = rect[2]
+            if rect_w < rect_h:
+                angle = angle + 90.0
+                width, height = rect_h, rect_w
+            else:
+                width, height = rect_w, rect_h
+            # Kontur zurück in Bild-Koordinaten verschieben
+            best_contour = biggest + np.array([rx, ry])
+    
+    # Falls keine Kontur: Winkel aus ROI-Seitenverhältnis schätzen
+    if best_contour is None:
+        if rw > rh:
+            angle = 0.0  # Horizontal
+        else:
+            angle = 90.0  # Vertikal
+        # Dummy-Kontur aus dem ROI-Rechteck
+        best_contour = np.array([[rx,ry],[rx+rw,ry],[rx+rw,ry+rh],[rx,ry+rh]]).reshape(-1,1,2)
+    
+    # minAreaRect im Bild-Frame für Visualisierung
+    vis_rect = cv2.minAreaRect(best_contour)
+    
+    print(f"  ✓ ROI: ({rx},{ry}) {rw}x{rh} → Mitte: ({cx},{cy})")
+    print(f"  ✓ Tiefe: {depth_val}mm, Winkel: {angle:.1f}°")
+    
+    return {
+        'pixel_x': cx, 'pixel_y': cy,
+        'depth_mm': depth_val, 'angle': angle,
+        'width': width, 'height': height,
+        'contour': best_contour, 'rect': vis_rect,
+        'roi': (rx, ry, rw, rh)
+    }
+
+
+def draw_detection(color_im, block_info):
+    """Zeichnet die Erkennung ins Bild."""
+    vis = color_im.copy()
+    cx, cy = block_info['pixel_x'], block_info['pixel_y']
+
+    # ROI-Rechteck (vom User gezeichnet)
+    if 'roi' in block_info:
+        rx, ry, rw, rh = block_info['roi']
+        cv2.rectangle(vis, (rx, ry), (rx+rw, ry+rh), (255, 165, 0), 2)  # Orange
+
+    # Erkannte Kontur + rotiertes Rechteck
+    cv2.drawContours(vis, [block_info['contour']], -1, (0, 255, 0), 2)
+    box = cv2.boxPoints(block_info['rect'])
+    cv2.drawContours(vis, [np.int32(box)], 0, (255, 0, 0), 2)
+
+    # Mittelpunkt
+    cv2.circle(vis, (cx, cy), 8, (0, 0, 255), -1)
+    cv2.circle(vis, (cx, cy), 20, (0, 0, 255), 2)
+
+    # Hauptachse
+    angle_rad = np.radians(block_info['angle'])
+    axis_len = max(block_info['width'], block_info['height']) / 2 + 20
+    dx = int(axis_len * np.cos(angle_rad))
+    dy = int(axis_len * np.sin(angle_rad))
+    cv2.arrowedLine(vis, (cx, cy), (cx + dx, cy + dy), (0, 255, 255), 3, tipLength=0.2)
+
+    cv2.putText(vis, f"Mitte: ({cx}, {cy})", (10, 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    cv2.putText(vis, f"Tiefe: {block_info['depth_mm']}mm", (10, 60),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    cv2.putText(vis, f"Winkel: {block_info['angle']:.1f} Grad (lange Achse)", (10, 90),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    return vis
+
+
+def main():
+    print("=" * 70)
+    print("  KALIBRIERUNG: Kamera → Roboter Koordinaten-Transformation")
+    print("=" * 70)
+    print()
+    print("Ablauf pro Messpunkt:")
+    print("  1. Block auf den Tisch legen")
+    print("  2. ENTER → Bild wird aufgenommen")
+    print("  3. Roboter über Panel manuell auf Block-Mitte fahren")
+    print("     (Greifer-Spitze genau auf Mittelpunkt, Klauen an langer Achse)")
+    print("  4. ENTER → Roboter-Position wird ausgelesen")
+    print("  5. Block verschieben/drehen und wiederholen (3-5x)")
+    print("  6. 'q' wenn genug Punkte gesammelt")
+    print()
+
+    # Roboter verbinden
+    print("Verbinde mit Roboter...")
+    gripper = bg.XArmBlockGripper(enable_auto_connect=True)
+    if not gripper.arm:
+        print("❌ Roboter nicht erreichbar!")
+        return
+
+    full_pos = gripper.arm.position
+    print(f"✓ Roboter verbunden: X={full_pos[0]:.1f} Y={full_pos[1]:.1f} Z={full_pos[2]:.1f}")
+    print(f"  Rotation: RX={full_pos[3]:.1f} RY={full_pos[4]:.1f} RZ={full_pos[5]:.1f}")
+
+    converter = CoordinateConverter()
+    measurements = []
+    point_nr = 0
+
+    while True:
+        point_nr += 1
+        print(f"\n{'─' * 50}")
+        print(f"  MESSPUNKT #{point_nr}")
+        print(f"{'─' * 50}")
+        input("Block auf Tisch legen → ENTER für Bildaufnahme...")
+
+        # Bild aufnehmen
+        print("📸 Nehme Bild auf...")
+        color_im, depth_im = capture_single_frame()
+        if color_im is None or depth_im is None:
+            print("❌ Bildaufnahme fehlgeschlagen!")
+            continue
+
+        capture_pos = list(gripper.arm.position)
+        cobot_z = capture_pos[2]
+        print(f"  Kamera-Pos: X={capture_pos[0]:.1f} Y={capture_pos[1]:.1f} Z={cobot_z:.1f}")
+
+        # Block manuell markieren (Rechteck zeichnen)
+        block = select_block_manually(color_im, depth_im)
+        if block is None:
+            print("❌ Kein Block markiert! Nochmal versuchen.")
+            continue
+
+        print(f"\n✓ Block erkannt:")
+        print(f"  Pixel:  ({block['pixel_x']}, {block['pixel_y']})")
+        print(f"  Tiefe:  {block['depth_mm']} mm")
+        print(f"  Winkel: {block['angle']:.1f}°")
+
+        # Berechnete Weltkoordinaten
+        calc_x, calc_y, calc_z = converter.pixel_to_world(
+            block['pixel_x'], block['pixel_y'], block['depth_mm'],
+            capture_pos[0], capture_pos[1], capture_pos[2]
+        )
+        print(f"\n  Berechnet (pixel_to_world):")
+        print(f"    X={calc_x:.1f}  Y={calc_y:.1f}  Z={calc_z:.1f}")
+
+        # Bild anzeigen
+        vis = draw_detection(color_im, block)
+        cv2.putText(vis, f"Berechnet: ({calc_x:.0f}, {calc_y:.0f}, {calc_z:.0f})",
+                    (10, 130), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
+        cv2.putText(vis, "Fahre Roboter auf Block-Mitte, dann ENTER im Terminal",
+                    (10, 170), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 150, 255), 2)
+        cv2.imshow("Kalibrierung", vis)
+        cv2.waitKey(1)
+
+        # Warten auf manuelle Positionierung
+        print(f"\n⏳ Fahre Roboter über Panel auf Block-Mitte.")
+        print(f"   Greifer-Spitze auf Mittelpunkt, Klauen parallel zur langen Achse.")
+        input("   Positioniert → ENTER...")
+
+        # Echte Position auslesen
+        real_pos = list(gripper.arm.position)
+        real_x, real_y, real_z = real_pos[0], real_pos[1], real_pos[2]
+        real_rz = real_pos[5]
+
+        dx = real_x - calc_x
+        dy = real_y - calc_y
+        dz = real_z - calc_z
+
+        print(f"\n✓ Echte Position: X={real_x:.1f} Y={real_y:.1f} Z={real_z:.1f} RZ={real_rz:.1f}")
+        print(f"\n📊 DIFFERENZ:")
+        print(f"    ΔX = {dx:+.1f} mm")
+        print(f"    ΔY = {dy:+.1f} mm")
+        print(f"    ΔZ = {dz:+.1f} mm")
+        print(f"    Bild-Winkel: {block['angle']:.1f}°  →  Robot-RZ: {real_rz:.1f}°  →  ΔWinkel: {real_rz - block['angle']:+.1f}°")
+
+        measurements.append({
+            'point_nr': point_nr,
+            'pixel_x': block['pixel_x'], 'pixel_y': block['pixel_y'],
+            'depth_mm': block['depth_mm'],
+            'block_angle_image': round(block['angle'], 2),
+            'capture_cobot_pos': [round(v, 2) for v in capture_pos],
+            'calculated_world': [round(calc_x, 2), round(calc_y, 2), round(calc_z, 2)],
+            'real_robot_pos': [round(v, 2) for v in real_pos],
+            'delta_x': round(dx, 2), 'delta_y': round(dy, 2), 'delta_z': round(dz, 2),
+            'delta_angle': round(real_rz - block['angle'], 2)
+        })
+
+        # Bild mit echten Daten aktualisieren
+        cv2.putText(vis, f"Echt: ({real_x:.0f}, {real_y:.0f}, {real_z:.0f}) RZ={real_rz:.0f}",
+                    (10, 210), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+        cv2.putText(vis, f"Delta: ({dx:+.0f}, {dy:+.0f}, {dz:+.0f})",
+                    (10, 250), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+        cv2.imshow("Kalibrierung", vis)
+        cv2.waitKey(1)
+
+        cv2.destroyAllWindows()
+        print(f"\n  ✓ Messpunkt #{point_nr} gespeichert!")
+        resp = input("  Nächster Punkt → ENTER, Fertig → 'q': ").strip().lower()
+        if resp == 'q':
+            break
+
+    # ===== AUSWERTUNG =====
+    if not measurements:
+        print("\nKeine Messpunkte!")
+        return
+
+    print(f"\n{'=' * 70}")
+    print(f"  AUSWERTUNG — {len(measurements)} Messpunkte")
+    print(f"{'=' * 70}")
+
+    print(f"\n{'Nr':>3} | {'Pixel':>12} | {'Tiefe':>5} | {'ΔX':>8} | {'ΔY':>8} | {'ΔZ':>8} | {'BildW':>6} | {'RobRZ':>6} | {'ΔW':>6}")
+    print("-" * 85)
+    for m in measurements:
+        print(f"{m['point_nr']:>3} | ({m['pixel_x']:>4},{m['pixel_y']:>4}) | {m['depth_mm']:>5} | "
+              f"{m['delta_x']:>+7.1f} | {m['delta_y']:>+7.1f} | {m['delta_z']:>+7.1f} | "
+              f"{m['block_angle_image']:>5.1f} | {m['real_robot_pos'][5]:>+5.1f} | {m['delta_angle']:>+5.1f}")
+
+    mean_dx = np.mean([m['delta_x'] for m in measurements])
+    mean_dy = np.mean([m['delta_y'] for m in measurements])
+    mean_dz = np.mean([m['delta_z'] for m in measurements])
+    mean_da = np.mean([m['delta_angle'] for m in measurements])
+    std_dx = np.std([m['delta_x'] for m in measurements])
+    std_dy = np.std([m['delta_y'] for m in measurements])
+
+    print(f"\n  Mittelwert: ΔX={mean_dx:+.1f}  ΔY={mean_dy:+.1f}  ΔZ={mean_dz:+.1f}  ΔWinkel={mean_da:+.1f}°")
+    print(f"  Streuung:   σX={std_dx:.1f}  σY={std_dy:.1f}")
+
+    # Achsen-Analyse (ab 2 Punkte)
+    if len(measurements) >= 2:
+        cx_arr = np.array([m['calculated_world'][0] for m in measurements])
+        cy_arr = np.array([m['calculated_world'][1] for m in measurements])
+        rx_arr = np.array([m['real_robot_pos'][0] for m in measurements])
+        ry_arr = np.array([m['real_robot_pos'][1] for m in measurements])
+
+        print(f"\n  ACHSEN-KORRELATION:")
+        if np.std(cx_arr) > 1:
+            print(f"    Korr(berechnX, realX) = {np.corrcoef(cx_arr, rx_arr)[0,1]:+.3f}")
+            print(f"    Korr(berechnX, realY) = {np.corrcoef(cx_arr, ry_arr)[0,1]:+.3f}")
+        if np.std(cy_arr) > 1:
+            print(f"    Korr(berechnY, realY) = {np.corrcoef(cy_arr, ry_arr)[0,1]:+.3f}")
+            print(f"    Korr(berechnY, realX) = {np.corrcoef(cy_arr, rx_arr)[0,1]:+.3f}")
+
+        for i in range(len(measurements) - 1):
+            m1, m2 = measurements[i], measurements[i + 1]
+            dcx = m2['calculated_world'][0] - m1['calculated_world'][0]
+            drx = m2['real_robot_pos'][0] - m1['real_robot_pos'][0]
+            dcy = m2['calculated_world'][1] - m1['calculated_world'][1]
+            dry = m2['real_robot_pos'][1] - m1['real_robot_pos'][1]
+            print(f"\n  Punkt {m1['point_nr']}→{m2['point_nr']}:")
+            if abs(dcx) > 5:
+                s = "gleich ✓" if dcx * drx > 0 else "GESPIEGELT ⚠️"
+                print(f"    X: berechn {dcx:+.0f}, real {drx:+.0f} → {s}")
+            if abs(dcy) > 5:
+                s = "gleich ✓" if dcy * dry > 0 else "GESPIEGELT ⚠️"
+                print(f"    Y: berechn {dcy:+.0f}, real {dry:+.0f} → {s}")
+
+    # Empfehlungen
+    print(f"\n{'─' * 50}")
+    print("EMPFOHLENE KORREKTUREN:")
+    print(f"{'─' * 50}")
+    print(f"  coord_calc.py:")
+    print(f"    camera_offset_x = {70.0 + mean_dx:.1f}  (war 70.0)")
+    print(f"    camera_offset_y = {0.0 + mean_dy:.1f}  (war 0.0)")
+    print(f"    camera_offset_z = {160.0 - mean_dz:.1f}  (war 160.0)")
+    print(f"  block_gripper.py:")
+    print(f"    grasp_rz = block_angle + ({mean_da:+.1f})")
+
+    # JSON speichern
+    out_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "STORAGE", "calibration_data.json")
+    with open(out_path, 'w') as f:
+        json.dump({
+            'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'measurements': measurements,
+            'summary': {
+                'mean_delta_x': round(mean_dx, 2),
+                'mean_delta_y': round(mean_dy, 2),
+                'mean_delta_z': round(mean_dz, 2),
+                'mean_delta_angle': round(mean_da, 2),
+                'std_delta_x': round(std_dx, 2),
+                'std_delta_y': round(std_dy, 2),
+            },
+            'recommended': {
+                'offset_x': round(70.0 + mean_dx, 2),
+                'offset_y': round(0.0 + mean_dy, 2),
+                'offset_z': round(160.0 - mean_dz, 2),
+                'angle_offset': round(mean_da, 2)
+            }
+        }, f, indent=2)
+    print(f"\n💾 Gespeichert: {out_path}")
+
+    print(f"\n{'=' * 70}")
+    print("  FERTIG! Nutze die empfohlenen Werte zum Aktualisieren.")
+    print(f"{'=' * 70}")
+
+
+if __name__ == "__main__":
+    main()
